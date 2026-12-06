@@ -371,8 +371,13 @@ async function measureTones(p) {
       const { p, ctx } = await open('/camera-view.html?layout=compat&decoder=h264');
       const text = await cover(p, 'hevc');
       check('H.264 copy: at the cap the pane says why (no black pane)', /can.t play H\.265 video, and the server is already converting as many cameras as it can/.test(text), text || 'no cover');
-      await ctx.close();
+      // Room again: the pane's next ask (every 20 s) gets the copy, and the cover goes with the first picture.
       await api('PUT', '/api/settings', { compat: { maxCopies: 8 } });
+      await p.waitForTimeout(23000);
+      const after = await cover(p, 'hevc'), st = await paneState(p, 'hevc');
+      const retry = await p.evaluate(() => !!window.__claudiferGrid.getPane('hevc')._client._compatRetryTimer);
+      check('H.264 copy: once there is room the copy plays, the cover goes and the asking stops', after === '' && st.onCopy && st.frames > 0 && !retry, JSON.stringify({ after, st, retry }));
+      await ctx.close();
     }
     await api('DELETE', '/api/layouts/compat');
     await api('DELETE', '/api/cameras/hevc');

@@ -653,7 +653,8 @@ export class WebCodecsClient {
     // (`_onCopy`, from the server's ack: an H.264 camera is served as it is).
     // `_compatSwitching` drops the old stream's messages still in flight;
     // `_pathStartedAt` is when the current decode path (WebCodecs, then
-    // <video>) got its config, for the no-picture check (_checkNoPicture).
+    // <video>) was first fed a keyframe (0 until then), for the no-picture
+    // check (_checkNoPicture).
     this._compat = _forcedDecoder === 'h264';
     this._onCopy = false;
     this._compatSwitching = false;
@@ -1012,7 +1013,11 @@ export class WebCodecsClient {
     if (this._stopped) return;  // message arrived after stop(); ignore.
     let msg;
     try { msg = JSON.parse(text); } catch { return; }
-    if (msg.type === 'subscribed') this._onCopy = msg.compat === true;
+    if (msg.type === 'subscribed') {
+      this._onCopy = msg.compat === true;
+      // Asked again after the cap and served now: no more asking.  (The cover goes with the next VIDEO_CONFIG: 'streaming'.)
+      clearTimeout(this._compatRetryTimer); this._compatRetryTimer = null;
+    }
     if (msg.type === 'compat-full') {
       // The server is making as many H.265 → H.264 copies as it may: say so
       // (not a black pane), and ask again now and then.
@@ -1170,7 +1175,7 @@ export class WebCodecsClient {
     // because the incoming `record` is a view into the WebSocket message
     // buffer, which becomes invalid after this handler returns.
     this._videoCodecRecord = record.slice();
-    this._pathStartedAt = performance.now();
+    this._pathStartedAt = 0;
 
     // This browser can't decode the codec at all (remembered, or ?decoder=h264): the server's H.264 copy.
     if (!this._compat && useCompatFor(fourCC)) {
@@ -1327,6 +1332,7 @@ export class WebCodecsClient {
         this._stats.pausedDrops = (this._stats.pausedDrops || 0) + 1;
         return;
       }
+      if ((view.getUint8(2) & FLAG_KEYFRAME) && !this._pathStartedAt) this._pathStartedAt = performance.now();
       this._mse.push(readBigInt64LE(view, 3), (view.getUint8(2) & FLAG_KEYFRAME) !== 0,
         new Uint8Array(view.buffer, view.byteOffset + 11, view.byteLength - 11));
       return;
@@ -1376,6 +1382,8 @@ export class WebCodecsClient {
       if (!isKey) return;
       this._waitingForKeyframe = false;
     }
+    // The no-picture clock starts at the first keyframe a configured decoder actually gets.
+    if (isKey && !this._pathStartedAt) this._pathStartedAt = performance.now();
 
     const pts  = readBigInt64LE(view, 3);
     const data = new Uint8Array(view.buffer, view.byteOffset + 11, view.byteLength - 11);
@@ -1634,7 +1642,7 @@ export class WebCodecsClient {
     this._videoQueue = [];
     this._stopMse();
     this._stats.mse = true;
-    this._pathStartedAt = performance.now();
+    this._pathStartedAt = 0;
     this._mse = new MsePlayer({
       fourCC: this._videoFourCC,
       codec:  this._videoCodecString,
@@ -1674,26 +1682,29 @@ export class WebCodecsClient {
   _checkNoPicture() {
     if (this._stats.framesRendered || !this._pathStartedAt || !this._canSwitchToCompat()) return;
     const now = performance.now();
-    if (this._decodingPaused() || this._configPending) { this._pathStartedAt = now; return; }
+    // Paused: nothing is fed; the clock starts again at the next keyframe fed.
+    if (this._decodingPaused() || this._configPending) { this._pathStartedAt = 0; return; }
     if (now - this._pathStartedAt < NO_PICTURE_MS) return;
+    // Only a timer, not hard evidence: this pane on this page moves on, nothing is remembered.
     if (!this._mse && _forcedDecoder !== 'webcodecs' && this._videoCodecString && mseSupports(this._videoCodecString)) {
       this._lastDecoderError = this._lastDecoderError || 'WebCodecs drew nothing';
-      rememberMse(this._videoFourCC);
       this._startMse();
       return;
     }
-    this._switchToCompat(this._mse ? '<video> drew nothing' : 'WebCodecs drew nothing');
+    this._switchToCompat(this._mse ? '<video> drew nothing' : 'WebCodecs drew nothing', false);
   }
 
   /**
    * Ask the server for the H.264 copy of this camera and variant, on the
-   * same socket (the server swaps the subscription), and remember the codec
-   * for a day.  The copy then plays on the normal WebCodecs H.264 path.
+   * same socket (the server swaps the subscription).  On hard evidence
+   * (`persist`: decoder errors, <video> dead twice) the codec is remembered
+   * for a day; the no-picture timer moves only this pane on this page.
+   * The copy then plays on the normal WebCodecs H.264 path.
    */
-  _switchToCompat(why) {
+  _switchToCompat(why, persist = true) {
     if (!this._canSwitchToCompat()) return;
     console.warn(`[LookyLooky] ${this._cameraId}: ${CODEC_NAMES[this._videoFourCC] || this._videoFourCC} does not play here (${why}) — switching to the server's H.264 copy`);
-    rememberCompat(this._videoFourCC);
+    if (persist) rememberCompat(this._videoFourCC);
     this._compat = true;
     clearTimeout(this._decoderRebuildTimer);
     this._decoderRebuildTimer = null;

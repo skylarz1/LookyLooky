@@ -28,7 +28,8 @@ const P = require('../server/protocol');
 const { DEFAULT_SETTINGS, deepMerge } = require('../server/config');
 const { CameraManager } = require('../server/cameras');
 const { StreamHub } = require('../server/ws-server');
-const { compatArgs } = require('../server/compat-copy');
+const { compatArgs, CompatPipeline } = require('../server/compat-copy');
+const { cleanSettings } = require('../server/config');
 
 const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`); };
@@ -61,6 +62,7 @@ function viewer(port, sub) {
     else if (t === P.MSG.VIDEO_CHUNK) v.chunks.push({ at: now, pts: Number(d.readBigInt64LE(3)), key: !!(d[2] & 1), catchup: !!(d[2] & 2) });
     else if (t === P.MSG.AUDIO_CHUNK || t === P.MSG.AUDIO_CONFIG) v.audio++;
     else if (t === P.MSG.STREAM_PROBLEM) v.problems.push(d.subarray(7).toString());
+    else if (t === P.MSG.STREAM_ERROR) (v.errors = v.errors || []).push(d.subarray(2).toString());
   });
   v.ws.on('close', () => { v.closed = true; });
   v.close = () => new Promise((r) => { if (v.closed) r(); else { v.ws.once('close', r); v.ws.close(); } });
@@ -119,7 +121,49 @@ function addedDelay(base, copy) {
 
   const settings = deepMerge(DEFAULT_SETTINGS, { ffmpeg: { idleTimeoutMs: 2000 }, compat: { maxCopies: 1 } });
   const cam = (id, url) => ({ id, name: id, enabled: true, sources: [{ label: 'main', url }] });
-  const store = { settings, cameras: [cam('c265', h265), cam('c265hd', h265hd), cam('c264', h264), cam('cloop', loop)], saveCameras() {} };
+  // ── timestamp matching, without FFmpeg (CompatPipeline._serverPts) ──
+  {
+    const F = 66667;    // 15 fps, µs
+    const OFF = 5e9;    // server clock = source FFmpeg PTS + OFF
+    const run = (fed, out) => {
+      const cp = new CompatPipeline({ log() {} }, null, { videoOffset: OFF });
+      for (const ff of fed) cp.note(ff + OFF);
+      return out.map((x) => cp._serverPts(x) - OFF - x);   // 0 = matched the frame FFmpeg's PTS names
+    };
+    const frames = (n, from = 0) => Array.from({ length: n }, (_, i) => (from + i) * F);
+    const fed = frames(12);
+    const drop = fed.filter((_, i) => i !== 4);
+    const r1 = run(fed, drop);
+    check('timestamps: a frame FFmpeg never puts out is skipped; the offset returns to zero', r1.every((d) => d === 0), r1.join());
+    const r2 = run(fed, fed.slice(3));
+    check('timestamps: frames dropped at the start (decoder skipping leading frames)', r2.every((d) => d === 0), r2.join());
+    // The source jumps +32 ms (a file loop); FFmpeg smooths it away: its output runs 32 ms behind from there.
+    const jumped = fed.map((t, i) => (i >= 6 ? t + 32000 : t));
+    const r3 = (() => {
+      const cp = new CompatPipeline({ log() {} }, null, { videoOffset: OFF });
+      for (const ff of jumped) cp.note(ff + OFF);
+      return fed.map((x, i) => cp._serverPts(x) - OFF - jumped[i]);   // 0 = the frame it came from
+    })();
+    check('timestamps: a smoothed jump keeps the 1:1 match', r3.every((d) => d === 0), r3.join());
+    const both = jumped.filter((_, i) => i !== 8);
+    const r4 = (() => {
+      const cp = new CompatPipeline({ log() {} }, null, { videoOffset: OFF });
+      for (const ff of jumped) cp.note(ff + OFF);
+      const outs = fed.filter((_, i) => i !== 8);
+      return outs.map((x, i) => cp._serverPts(x) - OFF - both[i]);
+    })();
+    check('timestamps: a jump and then a dropped frame', r4.every((d) => d === 0), r4.join());
+  }
+
+  // ── settings ──
+  {
+    const c = (v) => cleanSettings({ compat: v }).compat;
+    check('settings: maxCopies 0..64, maxWidth 160..3840 and even, else the defaults',
+      JSON.stringify([c({ maxCopies: 'x', maxWidth: 1281 }), c({ maxCopies: 65, maxWidth: 100 }), c({ maxCopies: 0, maxWidth: 'NaN' }), c({ maxCopies: 4.7, maxWidth: 641 })])
+      === JSON.stringify([{ maxCopies: 8, maxWidth: 1282 }, { maxCopies: 8, maxWidth: 1280 }, { maxCopies: 0, maxWidth: 1280 }, { maxCopies: 4, maxWidth: 642 }]));
+  }
+
+  const store = { settings, cameras: [cam('c265', h265), cam('c265hd', h265hd), cam('c264', h264), cam('cloop', loop), cam('c264new', h264), cam('cfail', h265), cam('cstall', loop)], saveCameras() {} };
   const mgr = new CameraManager(store);
   const hub = new StreamHub(mgr);
   mgr.hub = hub;
@@ -130,6 +174,16 @@ function addedDelay(base, copy) {
   const procs = () => [...mgr.processes].length;
 
   try {
+    // ── a copy asked for before the codec is known: no encoder for H.264 ──
+    {
+      const u = viewer(port, { cameraId: 'c264new', compat: true });
+      const got = await until(() => u.configs.includes('avc1') && u.chunks.length > 5);
+      const acks = u.json.map((j) => `${j.type}:${j.compat}`);
+      check('unknown codec: the copy waits for the source; H.264 is then served as it is, no encoder',
+        got && acks.includes('subscribed:false') && procs() === 1 && !mgr.sessions.get('c264new/main/h264')?.attached, `${acks.join()} ${procs()} FFmpeg`);
+      await u.close();
+      await until(() => procs() === 0, 5000);   // its source's idle stop, so the counts below are this camera's own
+    }
     // ── passthrough and copy of an H.265 camera ──
     const plain = viewer(port, { cameraId: 'c265' });
     check('passthrough viewer gets H.265', await until(() => plain.configs.includes('hvc1') && plain.chunks.length > 10), plain.configs.join());
@@ -150,7 +204,7 @@ function addedDelay(base, copy) {
     const cs = mgr.sessions.get('c265/main/h264');
     const cpu704 = cs?.active?.proc ? await cpuOf(cs.active.proc.pid, 10000) : null;
     console.log(`INFO  CPU of one copy, 704x480 H.265 -> H.264 at 15 fps: ${cpu704 == null ? 'n/a (no /proc)' : cpu704 + ' % of one core'} (${os.cpus().length} cores: ${os.cpus()[0]?.model})`);
-    const info = mgr.stats().sessions.find((x) => x.compat);
+    const info = mgr.stats().sessions.find((x) => x.compat && x.cameraId === 'c265');
     check('statistics: the copy is its own row, marked compat, with codec, size and the delay it adds', !!info && info.videoCodec === 'h264' && info.sourceCodec === 'hevc' && info.width === 704
       && info.addedDelayMs > 0 && Math.abs(info.addedDelayMs - d.p50) < 50,
       info && JSON.stringify({ variant: info.variant, state: info.state, videoCodec: info.videoCodec, sourceCodec: info.sourceCodec, width: info.width, addedDelayMs: info.addedDelayMs, cpuPct: info.cpuPct }));
@@ -194,6 +248,60 @@ function addedDelay(base, copy) {
     mgr.sessions.get('c265/main')._setProblem(P.PROBLEM.NO_VIDEO, 'The camera stopped sending video', true);
     check('a problem of the source is sent to the copy\'s viewers', await until(() => c3.problems.includes('The camera stopped sending video'), 2000), JSON.stringify(c3.problems));
     await c3.close(); await plain.close(); await p264.close(); await c264.close();
+
+    // ── the copy failing must never touch the source ──
+    {
+      const realStart = CompatPipeline.prototype.start;
+      CompatPipeline.prototype.start = function () { throw new Error('test: encoder start throws'); };
+      const pass = viewer(port, { cameraId: 'cfail' });
+      await until(() => pass.chunks.length > 5);
+      const bad = viewer(port, { cameraId: 'cfail', compat: true });
+      await sleep(3000);
+      CompatPipeline.prototype.start = realStart;
+      const n0 = pass.chunks.length; await sleep(2000);
+      check('encoder start throws: the copy viewer is told, the passthrough viewer keeps its frames',
+        (bad.errors || []).some((e) => /could not be made/.test(e)) && pass.chunks.length - n0 >= 25 && mgr.sessions.get('cfail/main').state === 'live',
+        `copy errors ${JSON.stringify(bad.errors)}, passthrough +${pass.chunks.length - n0} frames in 2 s`);
+      await bad.close(); await pass.close();
+      // A stalled encoder: it never reads its input.
+      CompatPipeline.prototype.start = function () {
+        const s = this.session;
+        const proc = require('child_process').spawn(process.execPath, ['-e', 'process.stdin.pause(); setInterval(() => {}, 1000)'], { stdio: ['pipe', 'pipe', 'pipe'] });
+        this.proc = proc;
+        s.manager.trackProcess(proc);
+        proc.stdin.on('error', () => {});
+        proc.on('close', (code, signal) => { this.exited = true; s.manager.untrackProcess(proc); this.emit('exit', code, signal, 'stalled'); });
+        proc.stdin.write(this.init);
+      };
+      const pass2 = viewer(port, { cameraId: 'cstall' });
+      await until(() => pass2.chunks.length > 5);
+      const st = viewer(port, { cameraId: 'cstall', compat: true });
+      await sleep(2000);
+      const n1 = pass2.chunks.length; await sleep(4000);
+      CompatPipeline.prototype.start = realStart;
+      check('encoder stalled: the passthrough viewer of the same source keeps its frames', pass2.chunks.length - n1 >= 50,
+        `+${pass2.chunks.length - n1} frames in 4 s`);
+      await st.close(); await pass2.close();
+    }
+
+    // ── the source gives up: the copy's viewers see its error, as passthrough viewers do ──
+    {
+      const pv = viewer(port, { cameraId: 'cloop' });
+      await until(() => pv.chunks.length > 5);
+      const cv = viewer(port, { cameraId: 'cloop', compat: true });
+      await until(() => cv.chunks.length > 5);
+      check('statistics: a copy is not counted as another stream', mgr.stats().activeStreams === [...mgr.sessions.values()].filter((x) => !x.compat && x.active && !x.active.exited).length
+        && mgr.stats().sessions.some((x) => x.compat && x.cameraId === 'cloop'));
+      const src = mgr.sessions.get('cloop/main');
+      src.restarts = Array.from({ length: 10 }, () => Date.now());
+      src._backoff('The camera stopped sending video', true);
+      await sleep(500);
+      check('source failed: the copy viewer gets the same error as the passthrough viewer',
+        (cv.errors || []).includes('The camera stopped sending video') && (pv.errors || []).includes('The camera stopped sending video') && mgr.sessions.get('cloop/main/h264').state === 'failed',
+        JSON.stringify({ copy: cv.errors, pass: pv.errors }));
+      await cv.close(); await pv.close();
+      await sleep(2500);
+    }
 
     // ── timestamps across a jump in the source's (a file loop) ──
     const lp = viewer(port, { cameraId: 'cloop' });

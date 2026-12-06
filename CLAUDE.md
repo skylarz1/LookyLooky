@@ -114,12 +114,14 @@ test/network.js           unreachable cameras: the TCP knock, STREAM_PROBLEM, wa
   Viewer reports carry `codec`, `mseCodec`, `decoderOutputs` and
   `decoderError`, so `/stats` can explain a black pane without a console.
 - **When `<video>` can't help either, the server re-encodes (issue 29).**
-  Two dead decoders with nothing drawn and no `<video>` for the codec, two
-  dead `<video>`s, or 5 s of data with nothing drawn after the last fallback
-  started: the client subscribes again on the same socket with
-  `compat: true` and gets the stream's **H.264 copy** (`compat-copy.js`).
-  Remembered per fourCC for a day (`looky.h264Copy`); `?decoder=h264` forces
-  it, `?decoder=webcodecs|mse` never use it. The copy is a raw-fMP4 consumer
+  Two dead decoders with nothing drawn and no `<video>` for the codec, or
+  two dead `<video>`s: the client subscribes again on the same socket with
+  `compat: true` and gets the stream's **H.264 copy** (`compat-copy.js`),
+  remembered per fourCC for a day (`looky.h264Copy`). A decoder that stays
+  silent 5 s after its first keyframe was fed (not while it waits for one:
+  a long GOP sends only deltas for seconds) moves to `<video>`, then the
+  copy, for that pane on that page only (a timer is no hard evidence).
+  `?decoder=h264` forces it, `?decoder=webcodecs|mse` never use it. The copy is a raw-fMP4 consumer
   of the passthrough session (no second camera connection, no restart of the
   passthrough FFmpeg), runs only while it has viewers, is shared, and at most
   `compat.maxCopies` run (then `{type:'compat-full'}` and a cover). Each
@@ -127,10 +129,16 @@ test/network.js           unreachable cameras: the TCP knock, STREAM_PROBLEM, wa
   get the PTS with each fragment; lowest pending one = next out), so the
   source's own audio (`StreamSession.followers`) stays in sync. Not FFmpeg's
   `-copyts` alone: it smooths a jump in the input timestamps away and the
-  copy then drifts off the audio (seen at a file loop, `test/compat.js`). A source
+  copy then drifts off the audio (seen at a file loop, `test/compat.js`).
+  The match is relative: the output's PTS step since the last match picks
+  the nearest pending frame, older pending ones (frames FFmpeg dropped) go.
+  Every raw-consumer callback of the copy is wrapped (`_guard`): a failing
+  copy fails alone, never into the source's fan-out. A source
   recycle restarts the copy (a short blip for copy viewers only). An H.264
-  stream asked for compat is served as it is; a stream whose codec is not
-  known yet (never probed, never played) gets a copy anyway.
+  stream asked for compat is served as it is; when the codec is not known
+  yet the copy waits for the source's init and hands H.264 viewers over to
+  the passthrough session (`_handOver`). Settings are clamped
+  (`cleanSettings`: maxCopies 0..64, maxWidth 160..3840, even).
 - **`CameraGrid.destroyAll()` keeps the grid's listeners; `destroy()`
   removes them.** The dashboard reuses the grid after `destroyAll()` on every
   layout switch.

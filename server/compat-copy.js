@@ -19,9 +19,10 @@
  *   - Audio is not re-encoded: the copy's viewers get the source's own
  *     audio messages (StreamSession.followers).
  *   - Video timestamps stay on the source's clock: each frame the encoder
- *     puts out takes the server PTS of the frame it was made from (the
- *     lowest PTS still waiting: one frame out per frame in, in presentation
- *     order).  So A/V sync holds and the viewers' delay reports include the
+ *     puts out takes the server PTS of the frame it was made from, found
+ *     among the frames still waiting by the step the output's own PTS took
+ *     since the last match (_serverPts).  A frame FFmpeg never put out is
+ *     skipped, so nothing drifts.  So A/V sync holds and the viewers' delay reports include the
  *     time the encoder takes.  (FFmpeg's own -copyts timestamps are not
  *     enough: it smooths a jump in the source's timestamps away, measured at
  *     a file loop, and the copy then drifts off the audio.)
@@ -66,7 +67,9 @@ class CompatPipeline extends EventEmitter {
     this.startedAt = Date.now();
     this.stderrTail = '';
     this.offset = null;
-    this.pending = [];          // server PTS of the frames fed and not yet put out, ascending
+    this.pending = [];          // { pts: server PTS, ff: source FFmpeg PTS } of frames fed, not yet out; by pts
+    this.last = null;           // last match: { ff, x: the output PTS it matched }
+    this.skipped = 0;           // frames fed that never came out
   }
 
   start() {
@@ -121,9 +124,28 @@ class CompatPipeline extends EventEmitter {
     proc.stdin.write(this.init);
   }
 
-  /** The server PTS of the next frame out: the lowest one fed and not yet put out. */
+  /**
+   * The server PTS of the frame the encoder just put out (`ptsUs`, FFmpeg's
+   * own, -copyts).  FFmpeg's PTS alone are not exact: it smooths a jump in
+   * the source's timestamps away (measured at a file loop).  So the match
+   * is relative: the output's step since the last match is applied to the
+   * last matched frame, and the waiting frame nearest to that wins; older
+   * waiting frames were dropped by FFmpeg and go.  The first match is by
+   * FFmpeg's PTS directly (no jump has happened yet).
+   */
   _serverPts(ptsUs) {
-    if (this.pending.length) return this.pending.shift();
+    if (this.pending.length) {
+      const target = this.last ? this.last.ff + (ptsUs - this.last.x) : ptsUs;
+      let k = 0;
+      for (let i = 1; i < this.pending.length; i++) {
+        if (Math.abs(this.pending[i].ff - target) < Math.abs(this.pending[k].ff - target)) k = i;
+        else if (this.pending[i].ff > target) break;
+      }
+      this.skipped += k;
+      const e = this.pending.splice(0, k + 1)[k];
+      this.last = { ff: e.ff, x: ptsUs };
+      return e.pts;
+    }
     // Fed without a PTS (should not happen): FFmpeg's own, on the source's clock.
     if (this.offset === null) this.offset = this._offsetFor(ptsUs);
     return ptsUs + this.offset;
@@ -141,16 +163,21 @@ class CompatPipeline extends EventEmitter {
     return nowUs() - ptsUs;
   }
 
+  /** Remember a frame fed to the encoder: its server PTS and the source FFmpeg's (= the copy's with -copyts). */
+  note(pts) {
+    const off = this.source && this.source.videoOffset;
+    const e = { pts, ff: off != null ? pts - off : pts };
+    // Sorted insert (a source with B-frames feeds them out of order); bounded.
+    let i = this.pending.length;
+    while (i > 0 && this.pending[i - 1].pts > pts) i--;
+    this.pending.splice(i, 0, e);
+    if (this.pending.length > 300) this.pending.shift();
+  }
+
   write(frag, pts) {
     const p = this.proc;
     if (!p || this.exited || !p.stdin.writable) return;
-    if (pts !== undefined) {
-      // Sorted insert (a source with B-frames feeds them out of order); bounded, should frames ever go missing.
-      let i = this.pending.length;
-      while (i > 0 && this.pending[i - 1] > pts) i--;
-      this.pending.splice(i, 0, pts);
-      if (this.pending.length > 300) this.pending.shift();
-    }
+    if (pts !== undefined) this.note(pts);
     if (p.stdin.writableLength > STDIN_MAX) {
       this.stderrTail += '\nThe H.264 copy cannot keep up';
       this.kill(true);
@@ -179,15 +206,68 @@ class CompatSession extends StreamSession {
     this.compat = true;
     this.src = src;               // the passthrough StreamSession of the same camera and variant
     this.attached = false;
+    // Called from the source's own fan-out: nothing that goes wrong here may
+    // reach the source stream and its passthrough viewers (_guard).
     this._raw = {
-      onInit: (init) => this._startEncoder(init),
-      onFragment: (frag, hasKey, pts) => { if (this.active) this.active.write(frag, pts); },
-      onReset: () => this._sourceReset(),
-      onProblem: (p) => this._sourceProblem(p),
+      onInit: (init) => this._guard(() => this._startEncoder(init)),
+      onFragment: (frag, hasKey, pts) => this._guard(() => { if (this.active) this.active.write(frag, pts); }),
+      onReset: () => this._guard(() => this._sourceReset()),
+      onProblem: (p) => this._guard(() => this._sourceProblem(p)),
     };
   }
 
   log(msg) { console.log(`[stream ${this.cameraId}/${this.label} h264] ${msg}`); }
+
+  /** Run a source callback; on an exception, this copy fails (its viewers are told) and the source goes on. */
+  _guard(fn) {
+    try { fn(); } catch (err) {
+      try {
+        this.log(`failed: ${err && err.stack || err}`);
+        const p = this.active;
+        this.active = null;
+        if (p) { p.removeAllListeners(); p.kill(true); }
+        const text = 'The H.264 copy of this camera could not be made';
+        this.lastError = text;
+        this._broadcast(P.streamError(text), true);
+        this._setProblem(P.PROBLEM.CAMERA, text, true);
+        this.stop('failed');
+      } catch { /* never into the source */ }
+    }
+  }
+
+  /**
+   * The source gave up (maxRestarts): its viewers get its STREAM_ERROR, and
+   * so do this copy's.  A new viewer, of either, starts the source again,
+   * and with it this copy (_startEncoder).
+   */
+  _sourceFailed(why) {
+    const p = this.active;
+    this.active = null;
+    if (p) { p.removeAllListeners(); p.kill(); }
+    if (!this.attached) return;
+    this.lastError = why || 'Stream failed';
+    this._broadcast(P.streamError(this.lastError), true);
+    this.state = 'failed';
+    this._srcFailed = true;
+  }
+
+  /**
+   * The source turned out to be H.264 (its codec was not known when this
+   * copy was asked for): no encoder.  Its viewers move to the source itself,
+   * told so with a `subscribed` ack saying compat: false.
+   */
+  _handOver() {
+    this.log('the stream is H.264 already — its viewers get it as it is');
+    const src = this.src;
+    for (const c of [...this.clients]) {
+      this.clients.delete(c);
+      c.session = src;
+      c.configSent = false;
+      c.json?.({ type: 'subscribed', cameraId: this.cameraId, quality: this.label, compat: false });
+      src.addClient(c);
+    }
+    this.stop('idle');
+  }
 
   ensureRunning() {
     clearTimeout(this.idleTimer); this.idleTimer = null;
@@ -236,7 +316,10 @@ class CompatSession extends StreamSession {
       this.active = null;
       if (this.liveSince) this._dropPicture();
     }
-    if (this.state === 'failed') return;
+    if (this.state === 'failed' && !this._srcFailed) return;   // (the copy's own failure: a new viewer retries)
+    this._srcFailed = false;
+    // Asked for before the codec was known: an H.264 stream needs no copy.
+    if (this.src.track && this.src.track.codec === 'h264') { setImmediate(() => this._handOver()); return; }
     this.state = 'starting';
     this.addedMs = null;
     this._startedAt = Date.now();

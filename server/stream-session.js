@@ -561,6 +561,7 @@ class StreamSession {
       this.log(`giving up after ${this.restarts.length - 1} restarts`);
       this._broadcast(P.streamError(why), true);
       this._setProblem(kind, why, true);
+      for (const f of this.followers) { try { f._sourceFailed(why); } catch { /* the copy's problem */ } }
       this.stop('failed');
       this.manager.onSessionFailed(this, why);
       return;

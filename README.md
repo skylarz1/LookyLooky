@@ -219,7 +219,8 @@ already has a trusted certificate. On the machine running Docker,
   at all: WebCodecs fails every frame, and `<video>` either can't play H.265
   or fails too. Such a pane asks the server for an **H.264 copy** of the same
   camera and variant and plays that, within a few seconds and without a
-  reload. The server makes the copy only while such a viewer watches it,
+  reload. (A decoder that only stays silent, without errors, moves that
+  pane for that page; only errors are remembered.) The server makes the copy only while such a viewer watches it,
   shares it between all of them, and feeds it from the stream it already has
   (no second connection to the camera or DVR). It is tuned for delay (x264
   `ultrafast` / `zerolatency`, no B-frames, a keyframe every second, the
@@ -266,10 +267,11 @@ Pipeline settings (Settings → Streaming):
 
 H.264 copy settings (only in `settings.json` or `PUT /api/settings`, e.g.
 `{"compat": {"maxCopies": 4}}`):
-- `compat.maxCopies` (8): H.264 copies running at once. Each takes a share
-  of a CPU core; see the *H.264 copy* rows on `/stats`.
-- `compat.maxWidth` (1280): copies are scaled down to this width; smaller
-  sources are not scaled up.
+- `compat.maxCopies` (8, 0 to 64): H.264 copies running at once. Each takes
+  a share of a CPU core; see the *H.264 copy* rows on `/stats`.
+- `compat.maxWidth` (1280, 160 to 3840, even): copies are scaled down to
+  this width; smaller sources are not scaled up.
+Other values fall back to the default.
 
 **RTSP over UDP:** Docker's bridged network blocks UDP camera traffic coming
 back in. A UDP stream that shows no picture within about 8 s switches itself

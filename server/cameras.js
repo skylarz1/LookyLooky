@@ -67,7 +67,9 @@ class CameraManager {
   /**
    * The H.264 copy of a camera variant for a viewer that cannot decode its
    * codec (compat-copy.js).  Returns { session } — null when the stream is
-   * H.264 already, so the viewer gets the passthrough stream — or
+   * H.264 already, so the viewer gets the passthrough stream; when the codec
+   * is not known yet the copy waits for the source's init and starts no
+   * encoder for H.264 (CompatSession._handOver) — or
    * { full: true } when settings.compat.maxCopies copies are running and
    * none of them is only lingering without viewers.
    */
@@ -388,7 +390,7 @@ class CameraManager {
   stats() {
     const sessions = [...this.sessions.values()];
     return {
-      activeStreams: sessions.filter((s) => s.active && !s.active.exited).length,
+      activeStreams: sessions.filter((s) => !s.compat && s.active && !s.active.exited).length,  // a copy has its own row, not a stream count
       sessions: sessions.map((s) => s.info()),
       mjpeg: [...this.mjpegs.values()].map((m) => m.info()),
       processes: this.processes.size,
