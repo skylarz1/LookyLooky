@@ -28,7 +28,7 @@ const P = require('../server/protocol');
 const { DEFAULT_SETTINGS, deepMerge } = require('../server/config');
 const { CameraManager } = require('../server/cameras');
 const { StreamHub } = require('../server/ws-server');
-const { compatArgs, CompatPipeline } = require('../server/compat-copy');
+const { compatArgs, CompatPipeline, copyCapKbps } = require('../server/compat-copy');
 const { cleanSettings } = require('../server/config');
 
 const results = [];
@@ -119,6 +119,22 @@ function addedDelay(base, copy) {
     args.join(' ').includes('-preset ultrafast -tune zerolatency') && args.includes('-bf') && args[args.indexOf('-bf') + 1] === '0'
     && args[args.indexOf('-g') + 1] === '15' && args.join(' ').includes("scale='min(iw,1280)':-2") && args.includes('-copyts'));
 
+  // ── the rate cap (copyCapKbps): 3 x the source, at least 0.125 bit per output pixel and frame ──
+  {
+    const cases = [
+      // [what, input, expected kbps]
+      ['1280x720 sub stream at 472 kbps: the output-pixel floor (was 590)', { inKbps: 472, width: 1280, height: 720 }, 1728],
+      ['704x480 sub stream at 264 kbps: 3 x the source (was 330)', { inKbps: 264, width: 704, height: 480 }, 792],
+      ['2560x1440 at 2500 kbps, scaled to 1280: 3 x the source', { inKbps: 2500, width: 2560, height: 1440 }, 7500],
+      ['1920x1080, bitrate unknown: floor of the 1280x720 output', { inKbps: 0, width: 1920, height: 1080 }, 1728],
+      ['nothing known: floor of 1280x720 at 15 fps', {}, 1728],
+      ['704x480 at 25 fps, bitrate unknown', { width: 704, height: 480, fps: 25 }, 1056],
+    ];
+    for (const [what, o, want] of cases) {
+      const got = copyCapKbps({ fps: 15, maxWidth: 1280, ...o });
+      check(`rate cap: ${what}`, got === want, `${got} kbps, want ${want}`);
+    }
+  }
   const settings = deepMerge(DEFAULT_SETTINGS, { ffmpeg: { idleTimeoutMs: 2000 }, compat: { maxCopies: 1 } });
   const cam = (id, url) => ({ id, name: id, enabled: true, sources: [{ label: 'main', url }] });
   // ── timestamp matching, without FFmpeg (CompatPipeline._serverPts) ──

@@ -38,10 +38,34 @@ const { StreamSession, FMP4_FLAGS, nowUs } = require('./stream-session');
 
 const STDIN_MAX = 4 * 1024 * 1024;   // encoder this far behind: restart it rather than queue
 
+// The copy's rate cap. libx264 ultrafast needs several times an H.265
+// source's bitrate for the same picture, so a cap near the source's bitrate
+// (1.25 x until 2026-12) starved low-bitrate sub streams: blocky picture.
+// Now -crf 23 decides the quality and the cap only stops runaway bitrate:
+// 3 x the source, and never under 0.125 bit per output pixel and frame (the
+// figure used before when the source's bitrate was unknown). Measured on a
+// 1280x720 15 fps 500 kbps H.265 source: SSIM 0.919 -> 0.958, CPU 9 -> 10 %
+// of one core, encoder delay unchanged. -bufsize stays = -maxrate (1 s).
+const CAP_SRC_FACTOR = 3;
+const CAP_FLOOR_BPP = 0.125;
+
+/**
+ * Rate cap (kbps) of one copy. `inKbps`: the source's bitrate (0 = unknown);
+ * `width`/`height`: the source size; the floor uses the output size, after
+ * scaling to `maxWidth`.
+ */
+function copyCapKbps({ inKbps, width, height, fps, maxWidth }) {
+  const sw = width || 1280;
+  const w = Math.min(sw, maxWidth || 1280);
+  const h = (height || 720) * (w / sw);
+  const floor = (w * h * (fps || 15) * CAP_FLOOR_BPP) / 1000;
+  return Math.round(Math.max(inKbps > 0 ? inKbps * CAP_SRC_FACTOR : 0, floor));
+}
+
 /** FFmpeg arguments for one copy: fMP4 of the source in on stdin, H.264 fMP4 out on stdout. */
 function compatArgs({ fps, maxWidth, kbps }) {
   const g = String(Math.max(1, Math.round(fps || 15)));          // a keyframe about every second
-  const rate = Math.max(300, Math.round(kbps || 0)) + 'k';       // capped near the source's bitrate
+  const rate = Math.max(300, Math.round(kbps || 0)) + 'k';       // the cap: see copyCapKbps
   return ['-hide_banner', '-nostdin', '-loglevel', 'warning',
     // Slice threads only: frame threads hold frames back (one per thread).
     // No +nobuffer: the probed packet is the GOP's keyframe (see CLAUDE.md).
@@ -80,8 +104,8 @@ class CompatPipeline extends EventEmitter {
     const v = s.manager.variantInfo(s.cameraId, s.label) || {};
     const maxWidth = Number(c.maxWidth) || 1280;
     const fps = v.fps || (src && src._bpsSample.fps) || 15;
-    // The source's bitrate: measured (every 2 s), or else from its cached GOP,
-    // or else about 0.1 bit per pixel and frame of the output size.
+    // The source's bitrate: measured (every 2 s), or else from its cached GOP
+    // (0 = unknown: copyCapKbps then uses its floor alone).
     let inKbps = src && src._bpsSample.inBps ? (src._bpsSample.inBps * 8) / 1000 : 0;
     const gop = src ? src.gop : [];
     if (!inKbps && gop.length > 4) {
@@ -89,9 +113,7 @@ class CompatPipeline extends EventEmitter {
       const sec = (ptsOf(gop[gop.length - 1]) - ptsOf(gop[0])) / 1e6;
       if (sec >= 0.25) inKbps = (gop.reduce((n, m) => n + m.length, 0) * 8) / 1000 / sec;
     }
-    const w = Math.min(v.width || 1280, maxWidth);
-    const h = (v.height || 720) * (w / (v.width || 1280));
-    const kbps = (inKbps > 0 ? inKbps : (w * h * fps * 0.1) / 1000) * 1.25;
+    const kbps = copyCapKbps({ inKbps, width: v.width, height: v.height, fps, maxWidth });
     const args = compatArgs({ fps, maxWidth, kbps });
     s.log(`spawn H.264 copy (${v.videoCodec || 'source'} ${v.width || '?'}x${v.height || '?'} -> h264, max ${Math.round(kbps)} kbps)`);
     const proc = spawn(settings.ffmpeg.path || 'ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -438,4 +460,4 @@ class CompatSession extends StreamSession {
   }
 }
 
-module.exports = { CompatSession, CompatPipeline, compatArgs };
+module.exports = { CompatSession, CompatPipeline, compatArgs, copyCapKbps };
