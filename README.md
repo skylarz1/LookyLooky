@@ -328,9 +328,12 @@ camera's own URL.
   the same FFmpeg CPU. Reading the relay opens no connection to the camera.
 - **A relay restart** is over in about a second, so the relay's first failure
   is tried again after 2 s instead of moving every stream in the building to
-  the recorders and cameras at once. Measured before this change: a restart
-  cost 5.5 s of picture; with the quick retry it should be about 2 to 3 s
-  (not yet measured).
+  the recorders and cameras at once. Measured: a restart cost 5.5 s of
+  picture before this change, 2.2 s with the quick retry (test relay, 2026-12-06).
+- **A relay that stays down** costs one gap: the 2 s retry plus however long
+  that retry takes to fail (instant when the port is refused, up to a few
+  seconds when the relay host does not answer), then the next step starts.
+  Measured with a test relay whose container was stopped: 7.2 s.
 - **If the relay fails again** within a minute (or right away when it
   rejected the login): the stream plays from the DVR address, or the camera
   if there is none or the DVR is resting too. Viewers see a short gap, not an
