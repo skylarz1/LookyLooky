@@ -226,7 +226,8 @@ if (Test-Path $override) {
         "    environment:",
         "      LOOKY_HOSTNAMES: `"$hostNames`"",
         "      TZ: `"$TimeZone`"",
-        "      # LOOKY_ADMIN_PASSWORD: `"change-me`""
+        "      # LOOKY_ADMIN_PASSWORD: `"change-me`"",
+        "      # LOOKY_CONTROL_TOKEN: `"a-long-random-string`""
     ) | Set-Content -Path $override -Encoding ASCII
     Ok "wrote docker-compose.override.yml (LAN IP $LanIp, time zone $TimeZone)"
     Warn "Give this PC a reserved IP on the router - the iPads' certificate is issued for $LanIp."

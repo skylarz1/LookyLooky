@@ -230,6 +230,7 @@ in `/data/settings.json`. Container options are environment variables:
 | `LOOKY_HTTPS` | 1 | `0` = HTTP only (TLS done by a reverse proxy) |
 | `LOOKY_TLS_CERT` / `LOOKY_TLS_KEY` | — | Your own certificate instead of the generated one |
 | `LOOKY_ADMIN_PASSWORD` / `LOOKY_ADMIN_USER` | — / admin | Basic auth on the dashboard, every write endpoint and camera details (which hold stream passwords). Viewing stays open. |
+| `LOOKY_CONTROL_TOKEN` | — | Token for the [Control API](#control-api), sent as `Authorization: Bearer <token>`. The admin password works there too; with neither set the control API is open. **Set it before pointing C4 at LookyLooky.** |
 | `LOOKY_ALLOWED_ORIGINS` | `*` | Origins allowed to call the API and open the media socket |
 | `LOOKY_DATA_DIR` | /data | cameras.json, layouts.json, settings.json, certs/, recordings/ |
 | `LOOKY_SEED_DIR` | /seed | First-boot import folder |
@@ -497,6 +498,83 @@ LOOKY_ADMIN_PASSWORD=... node tools/browserload.js --url https://looky.local --i
    - **Requirements:** the host page must be HTTPS too, and the wall's
      element needs a definite height.
 
+## Control API
+
+Lets another system (C4, the game controller) switch what a room's GM screen
+shows in its main pane when a puzzle or objective is unlocked or solved, and
+read which layouts exist and which cameras are in each. It is the network
+version of the wall's `select-camera` / `wall-layout` messages above.
+
+- **Room = layout**, addressed by id or name, case-insensitive (the same rule
+  as `wall.html?layout=`).
+- **Screen** = one open wall or view page. A page can carry a name,
+  `&screen=temple-gm`; names compare case-insensitively, and several pages may
+  share one. Every page registers, named or not.
+- **Main pane** = the wall's large pane, or the large panel of a view board on
+  a featured layout (`6f`, `7f`, …). A plain grid has none.
+
+Pages register over the media socket (`/cameras/stream`) with JSON
+`control-*` messages; the full set is documented at the top of
+`server/ws-server.js`.
+
+**Auth:** `Authorization: Bearer <LOOKY_CONTROL_TOKEN>`, or the admin user and
+password (Basic). Anything else is 401. With neither `LOOKY_CONTROL_TOKEN` nor
+`LOOKY_ADMIN_PASSWORD` set, the control API is open, like the other admin
+endpoints. The reads are protected too: screens include browser addresses.
+
+| Method | Path | Body | |
+|---|---|---|---|
+| GET | `/api/control/layouts` | | Every layout: `id`, `name`, `gridType`, `mainSlots`, `cameras: [{ slot, id, name, role: 'main' \| 'preview', exists, enabled, live, problem }]` (`problem` as in `/api/cameras`), the `screens` showing it now and its `lastCommand` |
+| GET | `/api/control/screens` | | Every registered page: `screen` (name or null), `page` (`wall` \| `view`), `layout`, `mainCameraId`, `manual` (a GM tap put it there), `connectedSince`, `addr`, `lastCommand` (with `source`, `event` and the page's `result`) |
+| POST | `/api/control/layouts/:layout/show` | `{ cameraId, hold?, source?, event? }` | Every screen on that layout shows `cameraId` in its main pane |
+| POST | `/api/control/screens/:name/show` | same | The same, for the screens with that name |
+| POST | `/api/control/screens/:name/layout` | `{ layout, source?, event? }` | The screens with that name switch to another layout |
+
+- A switched camera **stays** until the next command or a GM tap. `hold`
+  (seconds) sends the screen back to the camera it showed before, after that
+  long. A command always wins over an earlier GM tap.
+- `source` / `event` are free labels (`"c4"`, `"objective 7 unlocked"`). They
+  are kept with the command, shown in `/api/control/screens`, and written to
+  the server log with the target, the result and the time (12-hour Eastern).
+- **The answer** comes once every targeted screen replied, or after about 2 s:
+  ```json
+  { "id": 12,
+    "switched":    [{ "screen": "temple-gm", "page": "wall" }],
+    "notSwitched": [{ "screen": null, "page": "view", "reason": "plain grid has no main pane" },
+                    { "screen": "temple-tv", "page": "wall", "reason": "no answer" }] }
+  ```
+  A switched page that is still loading the camera is listed with
+  `"pending": true`. A room with no screens open answers 200 with both lists
+  empty.
+- **404** (with a message in `error`) for an unknown layout, an unknown camera,
+  a camera that is not in the target layout (for a named screen: the layout it
+  shows), and a screen name no page has registered since LookyLooky started.
+  **400** for a missing `cameraId` / `layout` or a bad `hold`.
+- **Memory:** the last command per layout and per screen name is kept in
+  memory. A page that connects or reconnects gets the newer of the two
+  replayed, so a GM screen reloaded mid-game comes back on the right camera; a
+  page moved to another layout gets that layout's last command. A command
+  still inside its `hold` is replayed with the time left; one whose hold ran
+  out is not. Nothing survives a restart: C4 re-sends on its next event.
+
+```bash
+TOKEN=...   # LOOKY_CONTROL_TOKEN
+curl -s -H "Authorization: Bearer $TOKEN" https://looky.local/api/control/layouts
+curl -s -H "Authorization: Bearer $TOKEN" https://looky.local/api/control/screens
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"cameraId":"cam-02","source":"c4","event":"objective 7 unlocked"}' \
+  https://looky.local/api/control/layouts/Temple/show
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"cameraId":"cam-05","hold":30,"source":"c4","event":"puzzle 3 solved"}' \
+  https://looky.local/api/control/screens/temple-gm/show
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"layout":"Lobby","source":"c4","event":"room reset"}' \
+  https://looky.local/api/control/screens/temple-gm/layout
+```
+
+(`--cacert ca.crt` or `-k` if the machine does not trust LookyLooky's local
+certificate yet; plain `http://<host>:8080` works too.)
+
 ## API
 
 | Method | Path | |
@@ -516,7 +594,8 @@ LOOKY_ADMIN_PASSWORD=... node tools/browserload.js --url https://looky.local --i
 | GET / POST | `/api/recordings`, `/start`, `/stop`; `/api/recordings/file/:name` (GET with Range, `?dl=1`; DELETE) | One recording at a time. Video copied, AAC audio, plays in Safari |
 | POST | `/api/discover` | ONVIF: profiles, resolutions, RTSP URLs, suggested main and sub |
 | GET | `/api/scan?base=192.168.1&start=1&end=254` | Server-sent events: found / progress / done |
-| WS | `/cameras/stream` | Media: see `server/protocol.js` and `public/js/camera/README.md` |
+| GET / POST | `/api/control/…` | C4 switching screens: see [Control API](#control-api) |
+| WS | `/cameras/stream` | Media: see `server/protocol.js` and `public/js/camera/README.md`; control pages: see the top of `server/ws-server.js` |
 
 ## Project layout
 
@@ -531,13 +610,14 @@ server/            Node server (only dependency: ws)
   mjpeg.js         thumbnails / MJPEG / snapshots (decoded from the running stream)
   cameras.js       camera list, status, sessions, recycle
   api.js           REST API          recordings.js  recordings
+  control.js       control API: registered screens, commands, last-command memory
   onvif.js         ONVIF discovery, keyframes on request   scan.js   subnet scan
   sources.js       FFmpeg inputs, camera session login, error messages
   tls.js           local CA + server certificate
   legacy-proxy.js  camera-proxy compatible endpoints
 public/            pages, the Claudifer viewer (js/camera), the wall widget, noodleman, styles
 config/            first-boot seed (real files are git-ignored; *.example.xml are templates)
-test/              e2e.js (browser smoke test), features.js (audio / zoom / quality), hevc.js, onvif.js
+test/              e2e.js (browser smoke test), features.js (audio / zoom / quality), hevc.js, onvif.js, control.js
 tools/             loadtest.js (many viewers), browserload.js (headless Chromium boards)
 docs/WINDOWS.md    Docker Desktop on Windows 11, step by step
 ```
