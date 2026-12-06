@@ -28,8 +28,11 @@
  *   { action: 'control-hello', screen: <name>|null, page: 'wall'|'view',
  *     layout: <layout id or name>, mainCameraId: <id>|null }
  *       on open, and again after every reconnect.  `screen` is the page's
- *       &screen= name (compared case-insensitively); pages without one
- *       register too.  Sending it again on the same socket re-registers.
+ *       &screen= name (compared case-insensitively, at most 64 characters);
+ *       pages without one register too.  Sending it again on the same socket
+ *       re-registers.  Registering needs no login (like the rest of this
+ *       socket); past 500 open screens or 500 names the server answers
+ *       { type: 'error', message } instead.
  *   { action: 'control-state', layout?, mainCameraId?, manual: bool }
  *       whenever the page's layout or main camera changes; manual: true when a
  *       GM tap did it.  Moving to another layout replays that layout's last
@@ -51,10 +54,20 @@
  *   { type: 'control-layout', id, layout, source?, event?, replay? }
  *       switch the page to layout (a layout id).
  *   source / event: the caller's labels ("c4", "objective 7 unlocked"), for display.
- *   replay: true = not a new command: the last one for this page's layout or
- *       screen name (the newer of the two), sent right after control-hello or
- *       a move to another layout.  Its hold is the time left; a command whose
- *       hold already ran out is not replayed.
+ *   replay: true = not a new command, sent right after control-hello:
+ *       1. the last control-layout for the page's screen name, when the page is
+ *          on another layout;
+ *       2. then the newer of the last control-show for the layout the page
+ *          will be on and the last control-show for its name (a control-layout
+ *          for the name clears the name's control-show).  When 1 was sent, 2
+ *          is for the new layout and arrives right after it: apply it once the
+ *          layout is up.  The page's control-state for that move replays
+ *          nothing more.
+ *       A page that moves to another layout any other way gets step 2 for the
+ *       new layout.  A replayed hold is the time left, and a command whose hold
+ *       already ran out is not replayed.  The hold of a replay runs from the
+ *       reloaded page's own state: "the camera that was main before" is the
+ *       page's default main camera, not what it showed before the command.
  *
  * Commands are remembered in memory only (not across a restart).
  */
@@ -195,6 +208,7 @@ class Viewer {
   onMessage(text) {
     let msg;
     try { msg = JSON.parse(text); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
     const mgr = this.hub.manager;
     if (this.screen && (msg.action === 'subscribe' || msg.action === 'subscribeThumb')) {
       this.json({ type: 'error', message: 'This is a control socket: open another one for video' });
@@ -247,7 +261,8 @@ class Viewer {
       case 'control-hello':
         if (!this.hub.control) return;
         this.unsubscribe();
-        this.screen = this.hub.control.hello(this, msg, this.screen);
+        try { this.screen = this.hub.control.hello(this, msg, this.screen); }
+        catch (err) { this.json({ type: 'error', message: err.message }); }
         break;
       case 'control-state':
         if (this.screen) this.hub.control.state(this.screen, msg);

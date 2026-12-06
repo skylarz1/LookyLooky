@@ -550,12 +550,17 @@ endpoints. The reads are protected too: screens include browser addresses.
   a camera that is not in the target layout (for a named screen: the layout it
   shows), and a screen name no page has registered since LookyLooky started.
   **400** for a missing `cameraId` / `layout` or a bad `hold`.
-- **Memory:** the last command per layout and per screen name is kept in
-  memory. A page that connects or reconnects gets the newer of the two
-  replayed, so a GM screen reloaded mid-game comes back on the right camera; a
-  page moved to another layout gets that layout's last command. A command
-  still inside its `hold` is replayed with the time left; one whose hold ran
-  out is not. Nothing survives a restart: C4 re-sends on its next event.
+- **Memory:** kept in memory: the last camera command per layout, and per
+  screen name the last layout switch and the last camera command after it. A
+  page that connects or reconnects gets its name's layout switch first (if it
+  is on another layout), then the newer of the layout's and the name's camera
+  command, so a GM screen reloaded mid-game comes back on the right layout and
+  camera. A page that moves to another layout gets the same camera rule for
+  the new layout. A command still inside its `hold` is replayed with the time
+  left; one whose hold ran out is not. Nothing survives a restart: C4 re-sends
+  on its next event.
+- **Pages register without a login**, like the media socket. The server caps
+  them at 500 open screens and 500 screen names.
 
 ```bash
 TOKEN=...   # LOOKY_CONTROL_TOKEN

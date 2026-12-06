@@ -13,15 +13,24 @@
  * every screen with a name.  The answer lists who switched and who didn't,
  * after every target answered or `timeoutMs` ran out ("no answer").
  *
- * The last command per layout and per screen name is kept in memory (never
- * on disk).  A page that registers gets the newer of the two replayed, with
- * the time left on its hold; a command whose hold has run out is not
- * replayed.  A page that moves to another layout gets that layout's last
- * command.  Nothing survives a restart: C4 re-sends on its next event.
+ * Kept in memory (never on disk): the last camera command per layout, and
+ * per screen name the last layout switch and the last camera command after
+ * it.  A page that registers gets its name's layout switch replayed first
+ * (when it is on another layout), then the newer still-valid camera command
+ * of "its layout" and "its name", with the time left on its hold; a command
+ * whose hold has run out is not replayed.  A page that moves to another
+ * layout gets the same camera rule for the new layout.  Nothing survives a
+ * restart: C4 re-sends on its next event.
+ *
+ * Registering is unauthenticated, like the media socket, so the registry is
+ * capped (MAX_SCREENS open pages, MAX_NAMES names) and every caller-supplied
+ * string is cut short and stripped of control characters before it is logged.
  */
 
 const TIMEOUT_MS = 2000;
 const MAX_HOLD_S = 24 * 3600;
+const MAX_SCREENS = 500;
+const MAX_NAMES = 500;
 
 /**
  * The large panel(s) of each featured grid type, as in CameraGrid's
@@ -36,7 +45,9 @@ function etTime(ms = Date.now()) {
   } catch { return new Date(ms).toISOString(); }
 }
 
-const text = (v, n) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, n) : null);
+/** Control characters (CR/LF included) become spaces, so a caller can't forge log lines. */
+const clean = (v) => String(v).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+const text = (v, n) => { const t = typeof v === 'string' ? clean(v).trim() : ''; return t ? t.slice(0, n) : null; };
 const nameKey = (name) => (name == null ? null : String(name).toLowerCase());
 const iso = (ms) => (ms == null ? null : new Date(ms).toISOString());
 
@@ -50,15 +61,18 @@ class Control {
    * @param {{layouts: object[]}} o.store
    * @param {{camera(id): object|null, list(): object[]}} o.manager
    */
-  constructor({ store, manager, timeoutMs = TIMEOUT_MS, log = (line) => console.log(line) }) {
+  constructor({ store, manager, timeoutMs = TIMEOUT_MS, log = (line) => console.log(line), maxScreens = MAX_SCREENS, maxNames = MAX_NAMES }) {
     this.store = store;
+    this.maxScreens = maxScreens;
+    this.maxNames = maxNames;
     this.manager = manager;
     this.timeoutMs = timeoutMs;
     this.log = log;
     this.screens = new Set();
     this.knownNames = new Map();      // name key -> name as first registered
     this.byLayout = new Map();        // layout id -> last command
-    this.byName = new Map();          // name key -> last command
+    this.byNameLayout = new Map();    // name key -> last layout switch
+    this.byNameShow = new Map();      // name key -> last camera command (cleared by a layout switch)
     this.waiting = new Map();         // command id -> { screens: Map<screen, entry>, done }
     this.nextCmd = 1;
     this.nextScreen = 1;
@@ -87,28 +101,50 @@ class Control {
 
   /** `control-hello`: register (or re-register) the socket's page, then replay. */
   hello(conn, msg, screen = null) {
+    const name = text(msg.screen, 64);
+    const key = nameKey(name);
+    if (!screen && this.screens.size >= this.maxScreens) throw new ControlError(503, `Too many screens registered (${this.maxScreens})`);
+    if (key && !this.knownNames.has(key) && this.knownNames.size >= this.maxNames) throw new ControlError(503, `Too many screen names (${this.maxNames})`);
     const s = screen || { id: this.nextScreen++, conn, connectedAt: Date.now(), lastCommand: null };
-    s.name = text(msg.screen, 64);
-    s.key = nameKey(s.name);
+    s.name = name;
+    s.key = key;
     s.page = msg.page === 'wall' ? 'wall' : 'view';
     this.setLayout(s, msg.layout);
     s.mainCameraId = text(msg.mainCameraId, 128);
     s.manual = false;
+    s.expectLayout = null;
     this.screens.add(s);
-    if (s.key && !this.knownNames.has(s.key)) this.knownNames.set(s.key, s.name);
+    if (key && !this.knownNames.has(key)) this.knownNames.set(key, name);
 
-    const candidates = [s.layoutId && this.byLayout.get(s.layoutId), s.key && this.byName.get(s.key)];
-    this.replay(s, candidates);
+    // The name's layout switch first, then the camera for the layout the page ends up on.
+    let layoutId = s.layoutId;
+    const sw = key && this.byNameLayout.get(key);
+    if (sw && sw.layout !== s.layoutId && this.store.layouts.some((l) => l.id === sw.layout)) {
+      this.replay(s, [sw]);
+      layoutId = s.expectLayout = sw.layout;
+    }
+    this.replayShow(s, layoutId);
     return s;
   }
 
   /** `control-state`: the page's layout or main camera changed. */
   state(s, msg) {
     const before = s.layoutId;
-    if (msg.layout !== undefined) this.setLayout(s, msg.layout);
+    let expected = false;
+    if (msg.layout !== undefined) {
+      this.setLayout(s, msg.layout);
+      // The move hello's replay asked for: its camera was already sent with it.
+      expected = !!s.expectLayout && s.layoutId === s.expectLayout;
+      s.expectLayout = null;
+    }
     if (msg.mainCameraId !== undefined) s.mainCameraId = text(msg.mainCameraId, 128);
     s.manual = msg.manual === true;
-    if (s.layoutId && s.layoutId !== before) this.replay(s, [this.byLayout.get(s.layoutId)]);
+    if (s.layoutId && s.layoutId !== before && !expected) this.replayShow(s, s.layoutId);
+  }
+
+  /** The newer still-valid camera command of "this layout" and "this screen's name". */
+  replayShow(s, layoutId) {
+    this.replay(s, [layoutId && this.byLayout.get(layoutId), s.key && this.byNameShow.get(s.key)]);
   }
 
   /** `control-result`: a page's answer to a command. */
@@ -211,8 +247,10 @@ class Control {
 
   remember(c) {
     const cmd = { ...c, id: this.nextCmd++, at: Date.now() };
+    const key = nameKey(c.target.screen);
     if (c.target.layout) this.byLayout.set(c.target.layout, cmd);
-    else this.byName.set(nameKey(c.target.screen), cmd);
+    else if (c.kind === 'layout') { this.byNameLayout.set(key, cmd); this.byNameShow.delete(key); }
+    else this.byNameShow.set(key, cmd);
     return cmd;
   }
 
@@ -264,10 +302,10 @@ class Control {
     const what = c.kind === 'show' ? `show ${c.cameraId}${c.hold ? ` for ${c.hold} s` : ''}` : `switch to layout ${c.layout}`;
     const where = c.target.layout ? `on layout ${c.target.layout}` : `on screen ${c.target.screen}`;
     const why = [c.source, c.event && `"${c.event}"`].filter(Boolean).join(' ');
-    return `${why ? why + ': ' : ''}${what} ${where}`;
+    return clean(`${why ? why + ': ' : ''}${what} ${where}`);
   }
 
-  label(name, page) { return `${name || '(unnamed)'} (${page})`; }
+  label(name, page) { return clean(`${name || '(unnamed)'} (${page})`); }
 
   /* --- reads (api.js) ----------------------------------------------------- */
 
@@ -319,4 +357,4 @@ class Control {
   }
 }
 
-module.exports = { Control, ControlError, etTime, MAIN_SLOTS };
+module.exports = { Control, ControlError, etTime, MAIN_SLOTS, MAX_SCREENS, MAX_NAMES };
