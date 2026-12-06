@@ -461,6 +461,65 @@ async function measureTones(p) {
     await api('DELETE', '/api/layouts/compat');
     await api('DELETE', '/api/cameras/hevc');
   }
+  // ── 12. Relay first: each stream's addresses in order in the camera dialog, and where it plays from ──
+  // The relay address is a closed port inside the instance: the relay fails,
+  // gets its one quick retry, and the stream plays from the camera.  (A relay
+  // that comes back is covered by test/network.js and the run on the test host.)
+  try {
+    await api('POST', '/api/cameras', { id: 'relayc', name: 'Relay test', group: 'Feature test', force: true,
+      sources: [{ label: 'main', url: 'test:640x360@25?tone=400', relayUrl: 'rtsp://127.0.0.1:1/relayc' },
+        { label: 'sub', url: 'test:320x180@25?tone=400', relayUrl: 'rtsp://127.0.0.1:1/relayc_sub' }] });
+    await api('POST', '/api/layouts', { id: 'relayl', name: 'relayl', gridType: '2x2', slots: { 0: { cameraId: 'relayc' } } });
+    // A viewer of the substream (a small pane): relay refused, 2 s, refused again, then the camera plays.
+    const v = await open('/camera-view.html?layout=relayl');
+    await v.p.waitForTimeout(4000);
+    const d = await open('/cameras.html');
+    const dialogs = []; d.p.on('dialog', (dlg) => { dialogs.push(dlg.message()); dlg.accept(); });
+    await d.p.evaluate(() => showAddModal('relayc')); await d.p.waitForTimeout(1500);
+    const form = await d.p.evaluate(() => ({
+      order: [...document.querySelectorAll('#camSourceOrder fieldset')].map((f) => [f.dataset.variant, ...[...f.querySelectorAll('input')].map((i) => i.id)]),
+      steps: [...document.querySelectorAll('#camSourceOrder fieldset[data-variant="main"] .src-step-name')].map((x) => x.textContent),
+      hint: document.getElementById('camSourceOrderHint').textContent,
+      relay: document.getElementById('camSubRelayUrl').value, cam: document.getElementById('camSubUrl').value,
+      nowSub: document.getElementById('camNowSub').textContent, nowSubWarn: document.getElementById('camNowSub').classList.contains('warn'),
+    }));
+    check('relay: the camera dialog lists each stream\'s addresses in the order tried (relay, recorder, camera)',
+      JSON.stringify(form.order) === JSON.stringify([['main', 'camRelayUrl', 'camDvrUrl', 'camUrl'], ['sub', 'camSubRelayUrl', 'camSubDvrUrl', 'camSubUrl']])
+      && /Relay/.test(form.steps[0]) && /Recorder/.test(form.steps[1]) && /Camera/.test(form.steps[2])
+      && /first address below that works: the relay, then the recorder \(DVR\), then the camera itself/.test(form.hint), JSON.stringify(form));
+    check('relay: the dialog shows the saved addresses and that the substream plays from the camera, not the relay',
+      form.relay === 'rtsp://127.0.0.1:1/relayc_sub' && form.cam === 'test:320x180@25?tone=400' && /playing from the camera now/.test(form.nowSub) && form.nowSubWarn, JSON.stringify(form));
+    // Change the main stream's relay address in the dialog and save: the stream test fails on it, "Save anyway" keeps it.
+    await d.p.fill('#camRelayUrl', 'rtsp://127.0.0.1:1/relayc_new');
+    await d.p.click('#saveBtn'); await d.p.waitForTimeout(15000);
+    const saved = (await api('GET', '/api/cameras/relayc')).sources || [];
+    check('relay: a relay address typed in the dialog is tested first and saved after "Save anyway"',
+      dialogs.some((m) => /Main stream: Relay address: The relay refused/.test(m) && /Save anyway/.test(m)) && saved.find((x) => x.label === 'main')?.relayUrl === 'rtsp://127.0.0.1:1/relayc_new'
+      && saved.find((x) => x.label === 'sub')?.relayUrl === 'rtsp://127.0.0.1:1/relayc_sub', JSON.stringify({ dialogs, saved: saved.map((x) => [x.label, x.relayUrl]) }));
+    check('relay (dialog): no page errors', d.errors.length === 0, d.errors.join(' | '));
+    await d.ctx.close();
+    // The statistics page: Via says the substream is on the camera because the relay is not playing.
+    await v.ctx.close();
+    const v2 = await open('/camera-view.html?layout=relayl');   // the save restarted the camera
+    await v2.p.waitForTimeout(4000);
+    const st = await open('/stats.html');
+    await st.p.waitForTimeout(3000);
+    const via = await st.p.evaluate(() => {
+      const row = [...document.querySelectorAll('tr')].find((r) => r.cells.length > 4 && /Relay test/.test(r.cells[0].textContent) && /sub/.test(r.cells[1].textContent));
+      return row ? { text: row.cells[3].textContent.trim(), title: row.cells[3].querySelector('span')?.title || '' } : null;
+    });
+    const api1 = ((await api('GET', '/api/stats')).sessions || []).find((x) => x.cameraId === 'relayc' && x.variant === 'sub' && !x.compat);
+    check('relay: statistics Via says "camera, not relay", with the reason on hover; /api/stats agrees',
+      via && via.text === 'camera, not relay' && /relay/i.test(via.title) && api1 && api1.relayWanted && !api1.relay && api1.relayGraces >= 1 && api1.relayFallbacks >= 1,
+      JSON.stringify({ via, api: api1 && { relay: api1.relay, relayError: api1.relayError, graces: api1.relayGraces, fallbacks: api1.relayFallbacks } }));
+    check('relay (stats): no page errors', st.errors.length === 0, st.errors.join(' | '));
+    await st.ctx.close(); await v2.ctx.close();
+  } catch (err) {
+    check('relay: no exception', false, err.stack);
+  } finally {
+    await api('DELETE', '/api/layouts/relayl');
+    await api('DELETE', '/api/cameras/relayc');
+  }
   await browser.close();
   const failed = results.filter((x) => !x).length;
   console.log(`\n${results.length - failed}/${results.length} checks passed`);

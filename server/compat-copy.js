@@ -452,6 +452,7 @@ class CompatSession extends StreamSession {
       ...base, compat: true,
       // How the source gets its picture; the copy itself is made here.
       multicast: false, multicastWanted: false, dvrWanted: base.dvrWanted, dvr: !!this.src.active?.dvr, dvrError: null,
+      relayWanted: base.relayWanted, relay: !!this.src.active?.relay, relayError: null,
       sourceCodec: this.src.track?.codec || this.manager.variantInfo(this.cameraId, this.label)?.videoCodec || null,
       sourceWidth: this.src.track?.width || null, sourceHeight: this.src.track?.height || null,
       // What the copy adds: how much later its frames go out than the source's.
