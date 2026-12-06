@@ -243,6 +243,77 @@ const names = (list) => list.map((x) => `${x.screen}/${x.page}`).sort().join(','
     check('a known name with no page open: 200, empty lists, remembered', r.status === 200 && r.json.switched.length === 0 && r.json.notSwitched.length === 0);
     void quitter;
 
+    /* --- per name: the layout switch and the camera after it ------------------- */
+    const roam = await page({ screen: 'roam', kind: 'wall', layout: 'lobby' });
+    await post('/api/control/screens/roam/layout', { layout: 'temple', source: 'c4', event: 'to temple' });
+    r = await post('/api/control/screens/roam/show', { cameraId: 'cam-c', source: 'c4', event: 'show c' });
+    check('name: a show after a layout switch reaches the moved page', r.status === 200 && names(r.json.switched) === 'roam/wall', JSON.stringify(r.json));
+    await roam.close();
+    const roam2 = await page({ screen: 'roam', kind: 'wall', layout: 'lobby' });   // reloaded: its URL still says lobby
+    await sleep(150);
+    const rr = shows(roam2);
+    check('name: a reloaded page gets the layout switch, then the camera, and nothing more',
+      rr.length === 2 && rr[0].type === 'control-layout' && rr[0].layout === 'temple' && rr[0].replay
+      && rr[1].type === 'control-show' && rr[1].cameraId === 'cam-c' && rr[1].replay, JSON.stringify(rr));
+    r = await get('/api/control/screens');
+    const roamInfo = r.json.screens.find((x) => x.screen === 'roam');
+    check('name: the reloaded page ends on the right layout and camera', roamInfo.layout === 'temple' && roamInfo.mainCameraId === 'cam-c', JSON.stringify(roamInfo));
+
+    // A page moving layouts by itself gets the newer of "the layout's" and "its name's".
+    const mover = await page({ screen: 'mover', kind: 'view', layout: 'lobby' });
+    await post('/api/control/layouts/temple/show', { cameraId: 'cam-b' });
+    await sleep(20);
+    await post('/api/control/screens/mover/show', { cameraId: 'cam-a' });
+    const moveTo = async (layout) => { mover.ws.send(JSON.stringify({ action: 'control-state', layout, mainCameraId: null, manual: true })); await sleep(120); return shows(mover).pop(); };
+    let mv = await moveTo('temple');
+    check('state: a layout change replays the show for the name when it is newer', mv.cameraId === 'cam-a' && mv.replay, JSON.stringify(mv));
+    await moveTo('lobby');
+    await post('/api/control/layouts/temple/show', { cameraId: 'cam-c' });
+    mv = await moveTo('temple');
+    check('state: ... and the show for the layout when that is newer', mv.cameraId === 'cam-c' && mv.replay, JSON.stringify(mv));
+
+    /* --- hello twice, a late answer, junk, log forging, caps ----------------- */
+    const count0 = (await get('/api/control/screens')).json.screens.length;
+    mover.ws.send(JSON.stringify({ action: 'control-hello', screen: 'mover-2', page: 'wall', layout: 'lobby', mainCameraId: null }));
+    await sleep(80);
+    r = await get('/api/control/screens');
+    check('hello twice on one socket re-registers, no second screen', r.json.screens.length === count0
+      && r.json.screens.some((x) => x.screen === 'mover-2' && x.page === 'wall' && x.layout === 'lobby') && !r.json.screens.some((x) => x.screen === 'mover'));
+
+    r = await post('/api/control/screens/temple-tv/show', { cameraId: 'cam-a' });
+    const lateId = r.json.id;
+    tv.ws.send(JSON.stringify({ action: 'control-result', id: lateId, applied: true }));
+    await sleep(60);
+    r = await get('/api/control/screens');
+    const tvAfter = r.json.screens.find((x) => x.screen === 'temple-tv').lastCommand;
+    check('a late control-result after the timeout updates the last command', tvAfter.id === lateId && tvAfter.result && tvAfter.result.applied === true, JSON.stringify(tvAfter));
+
+    for (const junk of ['null', '42', '"text"', '[]', 'not json']) mover.ws.send(junk);
+    mover.ws.send(JSON.stringify({ action: 'control-state', mainCameraId: 'cam-d', manual: true }));
+    await sleep(60);
+    r = await get('/api/control/screens');
+    check('junk messages (null, a number, a string) are ignored, the socket keeps working',
+      r.json.screens.some((x) => x.screen === 'mover-2' && x.mainCameraId === 'cam-d'));
+
+    const nLogs = logs.length;
+    await post('/api/control/layouts/lobby/show', { cameraId: 'cam-a', source: 'c4\r\n[control] forged', event: 'line\nbreak\u2028x' });
+    const newLogs = logs.slice(nLogs);
+    check('no line breaks or control characters reach the log', newLogs.length > 0 && newLogs.every((l) => !/[\u0000-\u001f\u2028]/.test(l)), JSON.stringify(newLogs));
+
+    control.maxNames = control.knownNames.size;
+    const capped = await page({ screen: 'one-too-many', kind: 'view', layout: 'lobby' });
+    const capMsg = capped.got[0];
+    control.maxNames = 500;
+    control.maxScreens = control.screens.size;
+    const capped2 = await page({ kind: 'view', layout: 'lobby' });
+    const capMsg2 = capped2.got[0];
+    control.maxScreens = 500;
+    r = await get('/api/control/screens');
+    check('caps: past the name / screen limit, control-hello is refused with a message',
+      capMsg && capMsg.type === 'error' && /screen names/.test(capMsg.message) && capMsg2 && capMsg2.type === 'error' && /screens registered/.test(capMsg2.message)
+      && !r.json.screens.some((x) => x.screen === 'one-too-many'), JSON.stringify([capMsg, capMsg2]));
+    for (const p of [roam2, mover, capped, capped2]) p.ws.close();
+
     /* --- the socket ---------------------------------------------------------- */
     gm.ws.send(JSON.stringify({ action: 'subscribe', cameraId: 'cam-a' }));
     const refused = await gm.next();
