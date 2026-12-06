@@ -52,6 +52,8 @@ function problemText(p) {
     case 'network-down': return ['Network error', 'No camera can be reached — check the camera network'];
     case 'server':       return ['Network error', 'Lost the connection to LookyLooky'];
     case 'no-video':     return ['No video from camera', p.text];
+    // This browser can't decode the stream, and the server makes no more H.264 copies (webcodecsClient.js).
+    case 'compat-full':  return ['Can’t play this camera here', `This PC can’t play ${p.text} video, and the server is already converting as many cameras as it can`];
     default:             return ['Camera error', p.text];
   }
 }

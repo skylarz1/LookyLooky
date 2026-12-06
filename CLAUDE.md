@@ -33,9 +33,12 @@ server/index.js           HTTP :8080 + HTTPS :8443 (HTTPS port also answers plai
 server/stream-session.js  one FFmpeg per camera variant: 3 pipes (fMP4 video copy, fMP4 Opus, raw mu-law PCM),
                           GOP cache for live-edge join, per-viewer GOP-aware backpressure (1013 kick), restart/backoff,
                           stall watchdog, make-before-break daily recycle, UDP→TCP fallback, slow-probe retry
+server/compat-copy.js     the H.264 copy: libx264 re-encode of a stream for viewers that can't decode its codec;
+                          a raw-fMP4 consumer of the stream's own session (like mjpeg.js), on demand, shared, capped
 server/fmp4.js            streaming fragmented-MP4 parser (avcC/hvcC → WebCodecs description, dOps)
 server/protocol.js        binary wire protocol — MUST match public/js/camera/webcodecsClient.js
-server/ws-server.js       /cameras/stream: subscribe {cameraId, quality, audio:'opus'|'pcm'|'none', audioEnabled}, thumbs, audio gating
+server/ws-server.js       /cameras/stream: subscribe {cameraId, quality, audio:'opus'|'pcm'|'none', audioEnabled, compat}, thumbs,
+                          audio gating
 server/mjpeg.js           thumbnails/MJPEG/snapshots decoded from the running session's fMP4 (no extra camera connection)
 server/cameras.js         camera list/status, sessions, keep-warm, recycle, stray reaping, probing
 server/api.js             REST API (see README)    server/config.js  persistence, defaults, XML/JSON import parsers
@@ -60,6 +63,8 @@ config/                   first-boot seed. Real cameras.xml / camera-layouts.xml
 test/e2e.js               browser smoke test     test/features.js  multi-audio, zoom, quality, per-pane speakers
 test/onvif.js             fake ONVIF camera: multicast discovery/lookup, keyframe requests, FFmpeg args, fallback memory
                           (no instance needed)
+test/compat.js            the H.264 copy over real sockets: served, shared, cap, idle stop, added delay, CPU per copy
+                          (no instance needed; FFmpeg with libx264/libx265 on PATH)
 test/network.js           unreachable cameras: the TCP knock, STREAM_PROBLEM, wait-then-restart; packet loss: held frames,
                           keyframe requests, loss history; DVR first: fallback to the camera and the retry (no instance needed)
 ```
@@ -108,6 +113,21 @@ test/network.js           unreachable cameras: the TCP knock, STREAM_PROBLEM, wa
   exact HEVC string, `mseCodecFor` opens it with the common `hvc1.1.6.L…B0`.
   Viewer reports carry `codec`, `mseCodec`, `decoderOutputs` and
   `decoderError`, so `/stats` can explain a black pane without a console.
+- **When `<video>` can't help either, the server re-encodes (issue 29).**
+  Two dead decoders with nothing drawn and no `<video>` for the codec, two
+  dead `<video>`s, or 5 s of data with nothing drawn after the last fallback
+  started: the client subscribes again on the same socket with
+  `compat: true` and gets the stream's **H.264 copy** (`compat-copy.js`).
+  Remembered per fourCC for a day (`looky.h264Copy`); `?decoder=h264` forces
+  it, `?decoder=webcodecs|mse` never use it. The copy is a raw-fMP4 consumer
+  of the passthrough session (no second camera connection, no restart of the
+  passthrough FFmpeg), runs only while it has viewers, is shared, and at most
+  `compat.maxCopies` run (then `{type:'compat-full'}` and a cover). `-copyts`
+  plus the source pipeline's offset keeps its PTS on the source's clock, so
+  the source's own audio (`StreamSession.followers`) stays in sync. A source
+  recycle restarts the copy (a short blip for copy viewers only). An H.264
+  stream asked for compat is served as it is; a stream whose codec is not
+  known yet (never probed, never played) gets a copy anyway.
 - **`CameraGrid.destroyAll()` keeps the grid's listeners; `destroy()`
   removes them.** The dashboard reuses the grid after `destroyAll()` on every
   layout switch.

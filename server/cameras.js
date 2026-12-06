@@ -13,6 +13,7 @@
 
 const fs = require('fs');
 const { StreamSession } = require('./stream-session');
+const { CompatSession } = require('./compat-copy');
 const { MjpegSession } = require('./mjpeg');
 const { probe } = require('./probe');
 const { KeyframeRequester } = require('./onvif');
@@ -61,6 +62,36 @@ class CameraManager {
     let s = this.sessions.get(key);
     if (!s) { s = new StreamSession(this, id, label); this.sessions.set(key, s); }
     return s;
+  }
+
+  /**
+   * The H.264 copy of a camera variant for a viewer that cannot decode its
+   * codec (compat-copy.js).  Returns { session } — null when the stream is
+   * H.264 already, so the viewer gets the passthrough stream — or
+   * { full: true } when settings.compat.maxCopies copies are running and
+   * none of them is only lingering without viewers.
+   */
+  compatSession(id, quality) {
+    const src = this.session(id, quality);
+    if (!src) return { session: null };
+    const codec = src.track?.codec || this.variantInfo(id, src.label)?.videoCodec;
+    if (codec === 'h264') return { session: null };
+    const key = `${id}/${src.label}/h264`;
+    let s = this.sessions.get(key);
+    const running = (x) => x.compat && x.attached;
+    if (!s || !running(s)) {
+      const max = Number(this.store.settings.compat?.maxCopies ?? 8);
+      const others = [...this.sessions.values()].filter((x) => x !== s && running(x));
+      if (others.length >= max) {
+        // A copy nobody watches any more (its idle linger) makes room.
+        const spare = others.length - 1 < max && others.find((x) => x.consumerCount === 0);
+        if (!spare) return { full: true, codec: codec || null };
+        spare.log('stopping early to make room for another H.264 copy');
+        spare.stop('idle');
+      }
+    }
+    if (!s) { s = new CompatSession(this, id, src.label, src); this.sessions.set(key, s); }
+    return { session: s };
   }
 
   mjpeg(id) {

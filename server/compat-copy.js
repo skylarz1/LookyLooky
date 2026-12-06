@@ -1,0 +1,314 @@
+'use strict';
+/**
+ * The H.264 copy: a low-delay H.264 re-encode of one camera stream, for
+ * viewers whose browser cannot decode the stream's own codec (a Windows 10
+ * Chrome that says it plays H.265, then fails every frame, and whose <video>
+ * fallback fails too).
+ *
+ *   - Made on demand: it runs only while a viewer subscribed with
+ *     `compat: true` watches it (plus the usual idle linger), and all such
+ *     viewers of one stream share one encoder.  Viewers that can decode the
+ *     original are not touched: they stay on the passthrough stream.
+ *   - Fed from the stream LookyLooky already has.  The copy is a raw-fMP4
+ *     consumer of the camera's own StreamSession (like the thumbnails in
+ *     mjpeg.js): no second connection to the camera or the recorder, and
+ *     the passthrough FFmpeg is never restarted for it.  Whatever the source
+ *     session does (recorder first, camera fallback, restarts, "no picture"
+ *     covers) the copy follows: a reset of the source restarts the encoder
+ *     at the source's next keyframe, its problems are passed on as they are.
+ *   - Audio is not re-encoded: the copy's viewers get the source's own
+ *     audio messages (StreamSession.followers).
+ *   - Video timestamps stay on the source's clock (-copyts, then the source
+ *     pipeline's offset), so A/V sync holds and the viewers' delay reports
+ *     include the time the encoder takes.
+ *
+ * At most settings.compat.maxCopies run at once (CameraManager.compatSession).
+ */
+
+const { spawn } = require('child_process');
+const { EventEmitter } = require('events');
+const { Fmp4Parser } = require('./fmp4');
+const P = require('./protocol');
+const { StreamSession, FMP4_FLAGS, nowUs } = require('./stream-session');
+
+const STDIN_MAX = 4 * 1024 * 1024;   // encoder this far behind: restart it rather than queue
+
+/** FFmpeg arguments for one copy: fMP4 of the source in on stdin, H.264 fMP4 out on stdout. */
+function compatArgs({ fps, maxWidth, kbps }) {
+  const g = String(Math.max(1, Math.round(fps || 15)));          // a keyframe about every second
+  const rate = Math.max(300, Math.round(kbps || 0)) + 'k';       // capped near the source's bitrate
+  return ['-hide_banner', '-nostdin', '-loglevel', 'warning',
+    // Slice threads only: frame threads hold frames back (one per thread).
+    // No +nobuffer: the probed packet is the GOP's keyframe (see CLAUDE.md).
+    '-flags', 'low_delay', '-thread_type', 'slice', '-probesize', '65536', '-analyzeduration', '0',
+    '-f', 'mp4', '-i', 'pipe:0',
+    '-map', '0:v:0', '-an', '-sn', '-dn', '-copyts', '-fps_mode', 'passthrough',
+    '-vf', `scale='min(iw,${maxWidth})':-2,format=yuv420p`,
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-profile:v', 'main',
+    '-bf', '0', '-g', g, '-keyint_min', g, '-sc_threshold', '0',
+    '-crf', '23', '-maxrate', rate, '-bufsize', rate,
+    ...FMP4_FLAGS, 'pipe:1'];
+}
+
+class CompatPipeline extends EventEmitter {
+  /** `source` is the source's Pipeline whose init started this one: its offset maps our PTS onto the server clock. */
+  constructor(session, init, source) {
+    super();
+    this.session = session;
+    this.init = init;
+    this.source = source;
+    this.proc = null;
+    this.exited = false;
+    this.startedAt = Date.now();
+    this.stderrTail = '';
+    this.offset = null;
+  }
+
+  start() {
+    const s = this.session;
+    const settings = s.manager.store.settings;
+    const c = settings.compat || {};
+    const src = s.src;
+    const v = s.manager.variantInfo(s.cameraId, s.label) || {};
+    const maxWidth = Number(c.maxWidth) || 1280;
+    const fps = v.fps || (src && src._bpsSample.fps) || 15;
+    const inKbps = src && src._bpsSample.inBps ? (src._bpsSample.inBps * 8) / 1000 : 0;
+    // Not measured yet: about 0.1 bit per pixel and frame of the output size.
+    const w = Math.min(v.width || 1280, maxWidth);
+    const h = (v.height || 720) * (w / (v.width || 1280));
+    const kbps = inKbps > 0 ? inKbps * 1.25 : (w * h * fps * 0.1) / 1000;
+    const args = compatArgs({ fps, maxWidth, kbps });
+    s.log(`spawn H.264 copy (${v.videoCodec || 'source'} ${v.width || '?'}x${v.height || '?'} -> h264, max ${Math.round(kbps)} kbps)`);
+    const proc = spawn(settings.ffmpeg.path || 'ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    this.proc = proc;
+    s.manager.trackProcess(proc);
+
+    const vp = new Fmp4Parser();
+    vp.on('init', (init) => {
+      const track = [...init.tracks.values()].find((t) => t.kind === 'video');
+      if (track) this.emit('video-init', track, init.raw);
+    });
+    vp.on('fragment', (f) => {
+      let first = true;
+      for (const smp of f.samples) {
+        if (smp.kind !== 'video') continue;
+        if (this.offset === null) this.offset = this._offsetFor(smp.ptsUs);
+        this.emit('video-sample', smp.ptsUs + this.offset, smp.isKey, smp.data, first ? f : null);
+        first = false;
+      }
+    });
+    vp.on('error', (e) => { s.log(`H.264 copy parse: ${e.message}`); this.kill(); });
+    proc.stdout.on('data', (d) => vp.push(d));
+    proc.stderr.on('data', (d) => { this.stderrTail = (this.stderrTail + d).slice(-4000); });
+    proc.stdin.on('error', () => { /* encoder went away: 'close' follows */ });
+    proc.on('error', (err) => { this.stderrTail += `\nspawn ${err.code || ''} ${err.message}`; });
+    proc.on('close', (code, signal) => {
+      this.exited = true;
+      s.manager.untrackProcess(proc);
+      this.emit('exit', code, signal, this.stderrTail);
+    });
+    proc.stdin.write(this.init);
+  }
+
+  /**
+   * With -copyts the copy's PTS are the source FFmpeg's, so the source
+   * pipeline's offset puts them on the server clock, the same as the
+   * passthrough frames and the audio.  Should that not hold (an FFmpeg that
+   * shifts timestamps after all), fall back to "now", as Pipeline does.
+   */
+  _offsetFor(ptsUs) {
+    const off = this.source && this.source.videoOffset;
+    if (off != null && Math.abs(ptsUs + off - nowUs()) < 5e6) return off;
+    this.session.log('H.264 copy: timestamps do not match the source — re-based on arrival');
+    return nowUs() - ptsUs;
+  }
+
+  write(frag) {
+    const p = this.proc;
+    if (!p || this.exited || !p.stdin.writable) return;
+    if (p.stdin.writableLength > STDIN_MAX) {
+      this.stderrTail += '\nThe H.264 copy cannot keep up';
+      this.kill(true);
+      return;
+    }
+    p.stdin.write(frag);
+  }
+
+  kill(hard = false) {
+    if (!this.proc || this.exited) return;
+    try { this.proc.stdin.end(); } catch { /* gone */ }
+    try { this.proc.kill(hard ? 'SIGKILL' : 'SIGTERM'); } catch { /* gone */ }
+    const p = this.proc;
+    setTimeout(() => { if (!this.exited) try { p.kill('SIGKILL'); } catch { /* gone */ } }, 3000).unref();
+  }
+}
+
+/**
+ * A StreamSession whose pipeline is the encoder above.  Viewers, the GOP
+ * cache, backpressure and the wire messages are the base class's; only the
+ * lifecycle differs (no camera of its own: it follows `src`).
+ */
+class CompatSession extends StreamSession {
+  constructor(manager, cameraId, label, src) {
+    super(manager, cameraId, label);
+    this.compat = true;
+    this.src = src;               // the passthrough StreamSession of the same camera and variant
+    this.attached = false;
+    this._raw = {
+      onInit: (init) => this._startEncoder(init),
+      onFragment: (frag) => { if (this.active) this.active.write(frag); },
+      onReset: () => this._sourceReset(),
+      onProblem: (p) => this._sourceProblem(p),
+    };
+  }
+
+  log(msg) { console.log(`[stream ${this.cameraId}/${this.label} h264] ${msg}`); }
+
+  ensureRunning() {
+    clearTimeout(this.idleTimer); this.idleTimer = null;
+    if (this.attached && this.state === 'failed') this._detach();   // a new viewer tries again
+    if (this.attached) { this.src.ensureRunning(); return; }          // (restarts a source that gave up)
+    this.attached = true;
+    this.restarts = [];
+    this.state = 'starting';
+    this._startedAt = Date.now();
+    this.problem = this.src.problem;
+    this.lastError = this.src.state === 'failed' ? this.src.lastError : null;
+    this.src.followers.add(this);
+    if (this.src.audioTrack) this._onAudioInit(this.src.audioTrack);
+    this.src.addRaw(this._raw);   // starts the source if needed; replays its init and GOP when it has them
+  }
+
+  _detach() {
+    if (!this.attached) return;
+    this.attached = false;
+    this.src.followers.delete(this);
+    this.src.removeRaw(this._raw);
+  }
+
+  stop(reason = 'idle') {
+    this._detach();
+    super.stop(reason);
+  }
+
+  /** Never kept warm: it exists for its viewers only. */
+  _scheduleIdle() {
+    if (this.consumerCount > 0) return;
+    clearTimeout(this.idleTimer);
+    const ms = this.manager.store.settings.ffmpeg.idleTimeoutMs ?? 30000;
+    this.idleTimer = setTimeout(() => {
+      if (this.consumerCount === 0) { this.log('idle — stopping'); this.stop('idle'); }
+    }, ms);
+  }
+
+  /** The source has (new) init: start the encoder afresh on it.  Its GOP follows. */
+  _startEncoder(init) {
+    if (!this.attached) return;
+    if (this.active) {
+      const old = this.active;
+      old.removeAllListeners();
+      old.kill();
+      this.active = null;
+      if (this.liveSince) this._dropPicture();
+    }
+    if (this.state === 'failed') return;
+    this.state = 'starting';
+    this._startedAt = Date.now();
+    if (this.src.audioTrack && !this.audioConfigMsg) this._onAudioInit(this.src.audioTrack);
+    const p = new CompatPipeline(this, init, this.src.active);
+    this.active = p;
+    p.on('video-init', (track, raw) => this._onVideoInit(p, track, raw));
+    p.on('video-sample', (pts, isKey, data, frag) => this._onVideoSample(p, pts, isKey, data, frag));
+    p.on('exit', (code, signal, tail) => this._onExit(p, code, signal, tail));
+    p.start();
+  }
+
+  /** The source lost its picture (or is being recycled away): wait for its next init. */
+  _sourceReset() {
+    const p = this.active;
+    this.active = null;
+    if (p) { p.removeAllListeners(); p.kill(); }
+    if (!this.attached) return;
+    this._dropPicture();
+    if (this.state !== 'failed') { this.state = 'starting'; this._startedAt = Date.now(); }
+  }
+
+  /** The source's "no picture" reasons are this copy's, word for word. */
+  _sourceProblem(p) {
+    if (!p) { this._clearProblem(); return; }
+    this.lostAt = p.since;
+    this._setProblem(p.kind, p.text, true);
+  }
+
+  _onExit(p, code, signal, tail) {
+    if (p !== this.active) return;
+    this.active = null;
+    if (!this.attached || ['idle', 'stopped', 'failed'].includes(this.state)) return;
+    const lastLine = String(tail || '').split('\n').map((l) => l.trim()).filter(Boolean).pop();
+    const why = lastLine || `FFmpeg exited (${signal || code})`;
+    this.lastError = why;
+    this.log(`exited: ${why}`);
+    this._dropPicture();
+    if (this.consumerCount === 0) { this.stop('idle'); return; }
+    const ff = this.manager.store.settings.ffmpeg;
+    const now = Date.now();
+    this.restarts = this.restarts.filter((t) => now - t < (ff.restartWindowMs || 300000));
+    this.restarts.push(now);
+    this.stats.restarts++;
+    if (this.restarts.length > (ff.maxRestarts || 10)) {
+      const text = 'The H.264 copy of this camera could not be made';
+      this.log(`giving up after ${this.restarts.length - 1} restarts`);
+      this._broadcast(P.streamError(text), true);
+      this._setProblem(P.PROBLEM.CAMERA, text, true);
+      this.stop('failed');
+      return;
+    }
+    this.state = 'backoff';
+    // Re-attaching replays the source's init and GOP, which starts a new encoder.
+    this.restartTimer = setTimeout(() => {
+      if (!this.attached || this.state !== 'backoff') return;
+      this.src.removeRaw(this._raw);
+      this.state = 'starting';
+      this._startedAt = Date.now();
+      this.src.addRaw(this._raw);
+    }, Math.min(10000, 1000 * this.restarts.length));
+  }
+
+  /** A copy that gets the source's frames but puts nothing out is restarted. */
+  _watchdog() {
+    const p = this.active;
+    const now = Date.now();
+    if (p && !p.exited && this.src.state === 'live' && now - this.src.lastVideoAt < 2000) {
+      const limit = this.manager.store.settings.ffmpeg.stallTimeoutMs || 10000;
+      if (this.state === 'starting' && now - this._startedAt > limit) {
+        this.log(`no picture within ${limit / 1000} s — restarting`);
+        p.stderrTail += '\nThe H.264 copy gave no picture';
+        p.kill(true);
+      } else if (this.state === 'live' && now - this.lastVideoAt > limit) {
+        this.log('stalled — restarting');
+        p.stderrTail += '\nThe H.264 copy stopped';
+        p.kill(true);
+      }
+    }
+    if (p) this._sampleRates(now);
+  }
+
+  _recycle() { /* follows the source's recycles (a new init) */ }
+
+  retryMulticast() { return false; }
+
+  info() {
+    const base = super.info();
+    return {
+      ...base, compat: true,
+      // How the source gets its picture; the copy itself is made here.
+      multicast: false, multicastWanted: false, dvrWanted: base.dvrWanted, dvr: !!this.src.active?.dvr, dvrError: null,
+      sourceCodec: this.src.track?.codec || this.manager.variantInfo(this.cameraId, this.label)?.videoCodec || null,
+      sourceWidth: this.src.track?.width || null, sourceHeight: this.src.track?.height || null,
+      // What the copy adds: how much later its frames go out than the source's.
+      addedDelayMs: this.ptsLagMs != null && this.src.ptsLagMs != null && this.state === 'live' ? Math.round(this.ptsLagMs - this.src.ptsLagMs) : null,
+    };
+  }
+}
+
+module.exports = { CompatSession, CompatPipeline, compatArgs };

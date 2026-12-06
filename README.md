@@ -215,6 +215,24 @@ already has a trusted certificate. On the machine running Docker,
   notes. `?decoder=mse` or `?decoder=webcodecs` in a page URL forces one.
   When a pane stays black, its notes also show the decoder's last error, and
   say so when the browser's `<video>` can't play the codec either.
+- **When neither can decode: the H.264 copy.** Some PCs can't decode H.265
+  at all: WebCodecs fails every frame, and `<video>` either can't play H.265
+  or fails too. Such a pane asks the server for an **H.264 copy** of the same
+  camera and variant and plays that, within a few seconds and without a
+  reload. The server makes the copy only while such a viewer watches it,
+  shares it between all of them, and feeds it from the stream it already has
+  (no second connection to the camera or DVR). It is tuned for delay (x264
+  `ultrafast` / `zerolatency`, no B-frames, a keyframe every second, the
+  source's frame rate, the bitrate capped near the source's, width at most
+  `compat.maxWidth`); it adds about one frame of delay (about 70 ms at
+  15 fps). Viewers that can decode the original never get it. The browser
+  remembers it per codec for a day; `?decoder=h264` forces it, while
+  `?decoder=webcodecs` / `?decoder=mse` never use it. At most
+  `compat.maxCopies` copies run at once (default 8); past that, the pane
+  says *This PC can't play H.265 video, and the server is already converting
+  as many cameras as it can* and asks again every 20 s. `/stats` lists each
+  copy as its own stream row (*H.264 copy*, with its CPU and the delay it
+  adds), and the viewer's notes say *H.264 copy*.
 - **iPhone:** it has no element fullscreen, so fullscreen is emulated.
 
 ## Configuration
@@ -245,6 +263,13 @@ Pipeline settings (Settings → Streaming):
   reason.
 - **Recycle after:** a daily preventive restart, done by starting the new
   FFmpeg before stopping the old one.
+
+H.264 copy settings (only in `settings.json` or `PUT /api/settings`, e.g.
+`{"compat": {"maxCopies": 4}}`):
+- `compat.maxCopies` (8): H.264 copies running at once. Each takes a share
+  of a CPU core; see the *H.264 copy* rows on `/stats`.
+- `compat.maxWidth` (1280): copies are scaled down to this width; smaller
+  sources are not scaled up.
 
 **RTSP over UDP:** Docker's bridged network blocks UDP camera traffic coming
 back in. A UDP stream that shows no picture within about 8 s switches itself
@@ -524,6 +549,7 @@ LOOKY_ADMIN_PASSWORD=... node tools/browserload.js --url https://looky.local --i
 server/            Node server (only dependency: ws)
   index.js         HTTP + HTTPS (HTTPS port also redirects plain HTTP), static files, boot
   stream-session.js  one FFmpeg per camera stream, viewers, GOP cache, backpressure, recycle
+  compat-copy.js   the H.264 copy for browsers that can't decode a stream's codec
   fmp4.js          fragmented-MP4 parser; completes H.265 configs from in-band parameter sets
   metrics.js       host, process and FFmpeg load for /api/stats
   loss-log.js      packet loss per stream and minute, 24 h, for /api/loss-history
@@ -537,7 +563,8 @@ server/            Node server (only dependency: ws)
   legacy-proxy.js  camera-proxy compatible endpoints
 public/            pages, the Claudifer viewer (js/camera), the wall widget, noodleman, styles
 config/            first-boot seed (real files are git-ignored; *.example.xml are templates)
-test/              e2e.js (browser smoke test), features.js (audio / zoom / quality), hevc.js, onvif.js
+test/              e2e.js (browser smoke test), features.js (audio / zoom / quality / H.264 copy), hevc.js, onvif.js,
+                   network.js, compat.js (the H.264 copy, no instance needed)
 tools/             loadtest.js (many viewers), browserload.js (headless Chromium boards)
 docs/WINDOWS.md    Docker Desktop on Windows 11, step by step
 ```

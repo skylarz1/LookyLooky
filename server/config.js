@@ -3,7 +3,7 @@
  * Configuration and persistence.
  *
  * Everything LookyLooky remembers lives in DATA_DIR (a Docker volume, /data):
- *   settings.json   camera-engine settings (ffmpeg, webcodecs, mjpeg, recordings)
+ *   settings.json   camera-engine settings (ffmpeg, webcodecs, compat, mjpeg, recordings)
  *   cameras.json    camera definitions, including their stream URLs
  *   layouts.json    named grid layouts
  *   certs/          the generated local CA and server certificate
@@ -60,6 +60,12 @@ const DEFAULT_SETTINGS = {
     // A pane's own HQ/LQ button and a view's quality override beat this.
     qualityPolicy: 'sub',
     mainMinWidth: 1280,
+  },
+  // The H.264 copy (compat-copy.js): a low-delay H.264 re-encode of a stream,
+  // made only while a viewer that cannot decode the stream's codec watches it.
+  compat: {
+    maxCopies: 8,             // copies running at once (each takes a share of a CPU core)
+    maxWidth: 1280,           // copies are scaled down to this width (smaller sources are not scaled up)
   },
   mjpeg: {
     enabled: true,
