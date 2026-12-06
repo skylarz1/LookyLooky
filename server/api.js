@@ -8,7 +8,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { sendJson, sendError, readJson, sse, sendFile, checkAuth } = require('./http-util');
+const { sendJson, sendError, readJson, sse, sendFile, checkAuth, checkControl } = require('./http-util');
 const { normaliseCamera, normaliseLayout, parseImport, slugify, defaultLayout, DATA_DIR } = require('./config');
 const { probe, multicastSetup } = require('./probe');
 const { discover, lookupMulticast, streamKey, sharedGroups } = require('./onvif');
@@ -18,7 +18,7 @@ const { redact, hostOf, clearMulticastMemory } = require('./sources');
 const VERSION = require('../package.json').version;
 
 function register(router, ctx) {
-  const { store, manager, recorder, hub, info, metrics, lossLog } = ctx;
+  const { store, manager, recorder, hub, info, metrics, lossLog, control } = ctx;
   const admin = (fn) => async (req, res, params, url) => {
     if (!checkAuth(req, res)) return;
     return fn(req, res, params, url);
@@ -278,6 +278,22 @@ function register(router, ctx) {
     store.saveLayouts();
     sendJson(res, 200, { ok: true });
   }));
+
+  /* --- control (C4 switches a room's main camera; control.js) --------------- */
+
+  if (control) {
+    // Bearer LOOKY_CONTROL_TOKEN or the admin password; the reads too (screens carry browser addresses).
+    const ctl = (fn) => async (req, res, params, url) => {
+      if (!checkControl(req, res)) return;
+      return fn(req, res, params, url);
+    };
+    const body = async (req) => { const b = await readJson(req); return b && typeof b === 'object' ? b : {}; };
+    router.get('/api/control/layouts', ctl((req, res) => sendJson(res, 200, { layouts: control.layoutsInfo() })));
+    router.get('/api/control/screens', ctl((req, res) => sendJson(res, 200, { screens: control.screensInfo() })));
+    router.post('/api/control/layouts/:layout/show', ctl(async (req, res, { layout }) => sendJson(res, 200, await control.show({ layout }, await body(req)))));
+    router.post('/api/control/screens/:name/show', ctl(async (req, res, { name }) => sendJson(res, 200, await control.show({ screen: name }, await body(req)))));
+    router.post('/api/control/screens/:name/layout', ctl(async (req, res, { name }) => sendJson(res, 200, await control.switchLayout(name, await body(req)))));
+  }
 
   /* --- settings ------------------------------------------------------------ */
 

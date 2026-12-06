@@ -116,20 +116,42 @@ function sendFile(req, res, file, { download = false, cache = 'no-cache', transf
   fs.createReadStream(file).pipe(res);
 }
 
+/** Constant-time string compare (hashed first, so the length doesn't leak either). */
+const digest = (v) => crypto.createHash('sha256').update(String(v)).digest();
+const safeEqual = (a, b) => crypto.timingSafeEqual(digest(a), digest(b));
+
+/** True when the request carries the admin user and password (LOOKY_ADMIN_PASSWORD) as Basic auth. */
+function basicOk(req) {
+  const pass = process.env.LOOKY_ADMIN_PASSWORD;
+  const m = /^Basic (.+)$/.exec(req.headers.authorization || '');
+  if (!pass || !m) return false;
+  const [u, ...rest] = Buffer.from(m[1], 'base64').toString().split(':');
+  return safeEqual(u, process.env.LOOKY_ADMIN_USER || 'admin') && safeEqual(rest.join(':'), pass);
+}
+
 /** Basic auth when LOOKY_ADMIN_PASSWORD is set; true when the request may proceed. */
 function checkAuth(req, res, realm = 'LookyLooky admin') {
-  const pass = process.env.LOOKY_ADMIN_PASSWORD;
-  if (!pass) return true;
-  const user = process.env.LOOKY_ADMIN_USER || 'admin';
-  const m = /^Basic (.+)$/.exec(req.headers.authorization || '');
-  if (m) {
-    const [u, ...rest] = Buffer.from(m[1], 'base64').toString().split(':');
-    const p = rest.join(':');
-    const eq = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
-    if (eq(u, user) && eq(p, pass)) return true;
-  }
+  if (!process.env.LOOKY_ADMIN_PASSWORD || basicOk(req)) return true;
   res.writeHead(401, { 'WWW-Authenticate': `Basic realm="${realm}", charset="UTF-8"`, 'Content-Type': 'text/plain' });
   res.end('Authentication required');
+  return false;
+}
+
+/**
+ * The control API (/api/control/...): `Authorization: Bearer <LOOKY_CONTROL_TOKEN>`
+ * or the admin Basic auth.  Open when neither is set.
+ */
+function checkControl(req, res) {
+  const token = process.env.LOOKY_CONTROL_TOKEN;
+  if (!token && !process.env.LOOKY_ADMIN_PASSWORD) return true;
+  const m = /^Bearer\s+(\S+)\s*$/i.exec(req.headers.authorization || '');
+  if (token && m && safeEqual(m[1], token)) return true;
+  if (basicOk(req)) return true;
+  const challenges = [];
+  if (token) challenges.push('Bearer realm="LookyLooky control"');
+  if (process.env.LOOKY_ADMIN_PASSWORD) challenges.push('Basic realm="LookyLooky admin", charset="UTF-8"');
+  res.setHeader('WWW-Authenticate', challenges);
+  sendError(res, 401, 'Not authorised: send Authorization: Bearer <LOOKY_CONTROL_TOKEN> (or the admin user and password)');
   return false;
 }
 
@@ -145,4 +167,4 @@ function cors(req, res) {
   }
 }
 
-module.exports = { Router, sendJson, sendError, readJson, readBody, sse, sendFile, checkAuth, cors, MIME };
+module.exports = { Router, sendJson, sendError, readJson, readBody, sse, sendFile, checkAuth, checkControl, cors, MIME };

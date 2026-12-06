@@ -17,6 +17,46 @@
  * Server → client: JSON acks ({ type:'subscribed' | 'error', … }) and the
  * binary messages in protocol.js.  A socket that never subscribes is fine:
  * the dashboard keeps one open so the server can count connected browsers.
+ *
+ * CONTROL CHANNEL (server/control.js; the HTTP side is /api/control/…, see the
+ * README "Control API").  A wall or view page opens one more socket here and
+ * registers as a "screen"; C4 then switches what it shows.  A control socket
+ * carries JSON only: it never subscribes to video (subscribe is refused) and
+ * protocol.js is not used on it.
+ *
+ * Page → server:
+ *   { action: 'control-hello', screen: <name>|null, page: 'wall'|'view',
+ *     layout: <layout id or name>, mainCameraId: <id>|null }
+ *       on open, and again after every reconnect.  `screen` is the page's
+ *       &screen= name (compared case-insensitively); pages without one
+ *       register too.  Sending it again on the same socket re-registers.
+ *   { action: 'control-state', layout?, mainCameraId?, manual: bool }
+ *       whenever the page's layout or main camera changes; manual: true when a
+ *       GM tap did it.  Moving to another layout replays that layout's last
+ *       command (see below).
+ *   { action: 'control-result', id, applied: bool, pending?: bool, reason?: string }
+ *       the answer to every control-show / control-layout, replays included.
+ *       applied: true = done (pending: true = accepted, still loading);
+ *       applied: false + reason = not done, in words for a person
+ *       ("plain grid has no main pane", "camera not in this layout").
+ *       The HTTP caller waits about 2 s for it, then lists the page as "no answer".
+ *
+ * Server → page:
+ *   { type: 'control-show', id, cameraId, hold?, source?, event?, replay? }
+ *       put cameraId in the main pane (the wall's large pane, or the featured
+ *       panel of a view board on a featured layout).  It stays until the next
+ *       command or a GM tap.  hold (seconds): after that long, go back to the
+ *       camera that was main before, unless another command or a GM tap came
+ *       in meanwhile.  A command always wins over an earlier GM tap.
+ *   { type: 'control-layout', id, layout, source?, event?, replay? }
+ *       switch the page to layout (a layout id).
+ *   source / event: the caller's labels ("c4", "objective 7 unlocked"), for display.
+ *   replay: true = not a new command: the last one for this page's layout or
+ *       screen name (the newer of the two), sent right after control-hello or
+ *       a move to another layout.  Its hold is the time left; a command whose
+ *       hold already ran out is not replayed.
+ *
+ * Commands are remembered in memory only (not across a restart).
  */
 
 const { WebSocketServer } = require('ws');
@@ -63,6 +103,7 @@ class Viewer {
     this.audioOn = true;
     this.bytesOut = 0;
     this.connectedAt = Date.now();
+    this.screen = null;   // set once the socket sent control-hello (control channel)
   }
 
   send(buf) {
@@ -155,6 +196,10 @@ class Viewer {
     let msg;
     try { msg = JSON.parse(text); } catch { return; }
     const mgr = this.hub.manager;
+    if (this.screen && (msg.action === 'subscribe' || msg.action === 'subscribeThumb')) {
+      this.json({ type: 'error', message: 'This is a control socket: open another one for video' });
+      return;
+    }
     switch (msg.action) {
       case 'subscribe': {
         this.unsubscribe();
@@ -199,6 +244,17 @@ class Viewer {
       case 'report':
         this.report = cleanReport(msg);
         break;
+      case 'control-hello':
+        if (!this.hub.control) return;
+        this.unsubscribe();
+        this.screen = this.hub.control.hello(this, msg, this.screen);
+        break;
+      case 'control-state':
+        if (this.screen) this.hub.control.state(this.screen, msg);
+        break;
+      case 'control-result':
+        if (this.screen) this.hub.control.result(this.screen, msg);
+        break;
       default:
         break;
     }
@@ -206,8 +262,9 @@ class Viewer {
 }
 
 class StreamHub {
-  constructor(manager, { allowedOrigins } = {}) {
+  constructor(manager, { allowedOrigins, control = null } = {}) {
     this.manager = manager;
+    this.control = control;   // control.js: screens and commands (null = no control channel)
     this.viewers = new Set();
     this.allowedOrigins = allowedOrigins;
     this.wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
@@ -215,7 +272,11 @@ class StreamHub {
       const v = new Viewer(ws, this, req);
       this.viewers.add(v);
       ws.on('message', (data, isBinary) => { if (!isBinary) v.onMessage(data.toString()); });
-      ws.on('close', () => { v.unsubscribe(); this.viewers.delete(v); });
+      ws.on('close', () => {
+        v.unsubscribe();
+        this.viewers.delete(v);
+        if (v.screen) this.control.drop(v.screen);
+      });
       ws.on('error', () => { /* close follows */ });
     });
   }
