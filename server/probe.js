@@ -6,7 +6,7 @@
  */
 
 const { spawn } = require('child_process');
-const { inputArgs, friendlyError, wantsMulticast, multicastState, noteMulticast } = require('./sources');
+const { inputArgs, friendlyError, wantsMulticast, multicastState, noteMulticast, stepReason } = require('./sources');
 
 function fpsOf(r) {
   const [n, d] = String(r || '').split('/').map(Number);
@@ -21,7 +21,7 @@ async function probe(source, settings, opts = {}) {
     const r = await probeOnce(source, settings, { ...opts, relay: true, timeoutMs: Math.min(opts.timeoutMs || 15000, 8000) });
     if (r.ok) return { ...r, relay: true };
     const next = await probeBelowRelay(source, settings, opts);
-    return { ...next, relayError: r.error || 'The relay address did not play' };
+    return { ...next, relayError: r.error ? stepReason(r.error, 'relay') : 'The relay address did not play' };
   }
   return probeBelowRelay(source, settings, opts);
 }
@@ -35,7 +35,7 @@ async function probeBelowRelay(source, settings, opts = {}) {
     const d = await probeOnce(source, settings, { ...opts, dvr: true, timeoutMs: Math.min(opts.timeoutMs || 15000, 8000) });
     if (d.ok) return { ...d, dvr: true };
     const c = await probeCamera(source, settings, opts);
-    return { ...c, dvrError: d.error || 'The DVR address did not play' };
+    return { ...c, dvrError: d.error ? stepReason(d.error, 'DVR') : 'The DVR address did not play' };
   }
   return probeCamera(source, settings, opts);
 }

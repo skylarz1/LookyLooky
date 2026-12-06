@@ -208,6 +208,16 @@ const RELAY_GRACE_MS = 2000;
 const RELAY_GRACE_WINDOW_MS = 60 * 1000;
 const RELAY_MAX_REST_MS = 10 * 60 * 1000;
 
+/**
+ * An FFmpeg reason as shown for the relay or the recorder: FFmpeg's messages
+ * are worded for cameras, so they are named after the step that failed, and
+ * any password in an address is masked.
+ */
+function stepReason(why, name) {
+  return String(why).replace(/(\/\/[^:/@\s]+:)[^@/\s]*@/g, '$1***@')
+    .replace(/\bThe camera\b/g, `The ${name}`).replace(/\bthe camera\b/g, `the ${name}`);
+}
+
 /* --- URLs ---------------------------------------------------------------- */
 
 function buildUrl(source) {
@@ -344,5 +354,5 @@ function friendlyError(stderr) {
 module.exports = {
   inputArgs, buildUrl, redact, hostOf, friendlyError, login, getSession, clearSession, clearAllSessions,
   httpRequest, basicHeader, wantsMulticast, multicastState, noteMulticast, clearMulticastMemory, MULTICAST_RETRY_MS,
-  reachable, probeHost, DVR_AUTH_RETRY_MS, RELAY_GRACE_MS, RELAY_GRACE_WINDOW_MS, RELAY_MAX_REST_MS,
+  reachable, probeHost, DVR_AUTH_RETRY_MS, RELAY_GRACE_MS, RELAY_GRACE_WINDOW_MS, RELAY_MAX_REST_MS, stepReason,
 };

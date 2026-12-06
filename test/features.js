@@ -494,7 +494,7 @@ async function measureTones(p) {
     await d.p.click('#saveBtn'); await d.p.waitForTimeout(15000);
     const saved = (await api('GET', '/api/cameras/relayc')).sources || [];
     check('relay: a relay address typed in the dialog is tested first and saved after "Save anyway"',
-      dialogs.some((m) => /Main stream: Relay address:/.test(m) && /Save anyway/.test(m)) && saved.find((x) => x.label === 'main')?.relayUrl === 'rtsp://127.0.0.1:1/relayc_new'
+      dialogs.some((m) => /Main stream: Relay address: The relay refused/.test(m) && /Save anyway/.test(m)) && saved.find((x) => x.label === 'main')?.relayUrl === 'rtsp://127.0.0.1:1/relayc_new'
       && saved.find((x) => x.label === 'sub')?.relayUrl === 'rtsp://127.0.0.1:1/relayc_sub', JSON.stringify({ dialogs, saved: saved.map((x) => [x.label, x.relayUrl]) }));
     check('relay (dialog): no page errors', d.errors.length === 0, d.errors.join(' | '));
     await d.ctx.close();

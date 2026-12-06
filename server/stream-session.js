@@ -37,15 +37,13 @@ const { Fmp4Parser, inbandParamSets, buildHvcc, replaceHvcc, hevcCodecString } =
 const P = require('./protocol');
 const {
   inputArgs, friendlyError, redact, clearSession, noteMulticast, clearMulticastMemory, wantsMulticast, MULTICAST_RETRY_MS, probeHost,
-  DVR_AUTH_RETRY_MS, RELAY_GRACE_MS, RELAY_GRACE_WINDOW_MS, RELAY_MAX_REST_MS,
+  DVR_AUTH_RETRY_MS, RELAY_GRACE_MS, RELAY_GRACE_WINDOW_MS, RELAY_MAX_REST_MS, stepReason,
 } = require('./sources');
 
 /** The three places a stream can come from, best first (sources.js "Relay first"). */
 const VIA_RANK = { relay: 0, dvr: 1, camera: 2 };
 const viaOf = (p) => (p.relay ? 'relay' : p.dvr ? 'dvr' : 'camera');
-/** An FFmpeg reason as shown for the relay or the recorder: named after it, with any password masked. */
-const reasonFor = (why, name) => String(why).replace(/(\/\/[^:/@\s]+:)[^@/\s]*@/g, '$1***@')
-  .replace(/\bThe camera\b/g, `The ${name}`).replace(/\bthe camera\b/g, `the ${name}`);
+const reasonFor = stepReason;   // FFmpeg's camera wording, named after the relay or the recorder, password masked
 const restText = (ms) => (ms >= 3600000 ? `${Math.round(ms / 3600000)} h` : ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`);
 
 const SOFT_CAP = 1.5 * 1024 * 1024;
