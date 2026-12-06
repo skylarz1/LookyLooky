@@ -3,7 +3,7 @@
  * Configuration and persistence.
  *
  * Everything LookyLooky remembers lives in DATA_DIR (a Docker volume, /data):
- *   settings.json   camera-engine settings (ffmpeg, webcodecs, mjpeg, recordings)
+ *   settings.json   camera-engine settings (ffmpeg, webcodecs, compat, mjpeg, recordings)
  *   cameras.json    camera definitions, including their stream URLs
  *   layouts.json    named grid layouts
  *   certs/          the generated local CA and server certificate
@@ -67,6 +67,12 @@ const DEFAULT_SETTINGS = {
     qualityPolicy: 'sub',
     mainMinWidth: 1280,
   },
+  // The H.264 copy (compat-copy.js): a low-delay H.264 re-encode of a stream,
+  // made only while a viewer that cannot decode the stream's codec watches it.
+  compat: {
+    maxCopies: 8,             // copies running at once (each takes a share of a CPU core)
+    maxWidth: 1280,           // copies are scaled down to this width (smaller sources are not scaled up)
+  },
   mjpeg: {
     enabled: true,
     fps: 5,
@@ -105,9 +111,23 @@ function deepMerge(base, over) {
   return out;
 }
 
+/**
+ * Settings that must be sane numbers, whatever settings.json or a PUT says;
+ * anything else falls back to the default.  Changes `s` in place.
+ */
+function cleanSettings(s) {
+  const c = s.compat = (s.compat && typeof s.compat === 'object') ? s.compat : { ...DEFAULT_SETTINGS.compat };
+  const n = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN);
+  const copies = n(c.maxCopies);
+  c.maxCopies = Number.isFinite(copies) && copies >= 0 && copies <= 64 ? Math.floor(copies) : DEFAULT_SETTINGS.compat.maxCopies;
+  const width = n(c.maxWidth);
+  c.maxWidth = Number.isFinite(width) && width >= 160 && width <= 3840 ? Math.round(width / 2) * 2 : DEFAULT_SETTINGS.compat.maxWidth;
+  return s;
+}
+
 class Store {
   constructor() {
-    this.settings = deepMerge(DEFAULT_SETTINGS, readJson('settings.json', {}));
+    this.settings = cleanSettings(deepMerge(DEFAULT_SETTINGS, readJson('settings.json', {})));
     this.cameras = readJson('cameras.json', null);
     this.layouts = readJson('layouts.json', null);
     this.firstBoot = this.cameras === null;
@@ -117,7 +137,7 @@ class Store {
 
   saveSettings(s) {
     // Merge rather than replace, so a client that does not know a key cannot delete it.
-    this.settings = deepMerge(DEFAULT_SETTINGS, deepMerge(this.settings, s));
+    this.settings = cleanSettings(deepMerge(DEFAULT_SETTINGS, deepMerge(this.settings, s)));
     writeJson('settings.json', this.settings);
   }
   saveCameras() { writeJson('cameras.json', this.cameras); }
@@ -349,7 +369,7 @@ function parseImport(name, text) {
 }
 
 module.exports = {
-  DATA_DIR, DEFAULT_SETTINGS, Store, deepMerge, defaultLayout, readJson, writeJson,
+  DATA_DIR, DEFAULT_SETTINGS, Store, deepMerge, cleanSettings, defaultLayout, readJson, writeJson,
   normaliseCamera, normaliseLayout, normaliseSource, sourceType, slugify,
   parseImport, parseCamerasXml, parseLayoutsXml, parseProxyJson, ID_RE,
 };

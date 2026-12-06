@@ -11,6 +11,17 @@ const results = [];
 const check = (name, ok, detail = '') => { results.push(ok); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`); };
 const TONES = [300, 500, 700, 900];
 
+/** Wait (up to `ms`) until no H.264 copy runs any more: the idle stop after its last viewer left. */
+async function p0Wait(apiFn, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const rows = ((await apiFn('GET', '/api/stats')).sessions || []).filter((x) => x.compat && x.state !== 'idle');
+    if (!rows.length) return true;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return false;
+}
+
 async function api(method, path, body) {
   const r = await fetch(API + path, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
   return r.json().catch(() => ({}));
@@ -355,6 +366,101 @@ async function measureTones(p) {
     await api('PUT', '/api/settings', { webcodecs: { lowDelayCanvas: false } });   // leave the instance as found
   }
 
+  // ── 12. The H.264 copy, for a browser that can't decode H.265 (server/compat-copy.js) ──
+  // Needs an H.265 file inside the instance, e.g. made there with
+  //   ffmpeg -f lavfi -i testsrc2=size=704x480:rate=15 -f lavfi -i sine -t 20 -c:v libx265 -tag:v hvc1 -c:a aac /data/hevc.mp4
+  // and LOOKY_HEVC_FILE=/data/hevc.mp4.  The "broken" browser is the Windows 10 Chrome of issue 29:
+  // WebCodecs says it supports H.265, then every decode fails; <video> says no to H.265.
+  const HEVC = process.env.LOOKY_HEVC_FILE;
+  if (!HEVC) console.log('SKIP  H.264 copy checks: set LOOKY_HEVC_FILE to an H.265 file inside the instance');
+  else {
+    await api('POST', '/api/cameras', { id: 'hevc', name: 'HEVC', group: 'Feature test', force: true, sources: [{ label: 'main', url: HEVC }] });
+    await api('POST', '/api/layouts', { id: 'compat', name: 'compat', gridType: '2x2', slots: { 0: { cameraId: 'hevc' }, 1: { cameraId: 'tone0' } } });
+    const broken = () => {
+      const Real = window.VideoDecoder;
+      const h265 = (c) => /^(hvc1|hev1)/.test(c || '');
+      class Broken extends Real {
+        constructor(init) { super(init); this._onErr = init.error; }
+        configure(c) { this._fake = h265(c.codec); if (!this._fake) super.configure(c); }
+        get state() { return this._fake ? (this._dead ? 'closed' : 'configured') : super.state; }
+        get decodeQueueSize() { return this._fake ? 0 : super.decodeQueueSize; }
+        decode(chunk) {
+          if (!this._fake) { super.decode(chunk); return; }
+          if (this._dead) return;
+          this._dead = true;
+          setTimeout(() => this._onErr(new DOMException('Decoding error.', 'EncodingError')), 5);
+        }
+        close() { this._dead = true; try { super.close(); } catch { /* never configured */ } }
+      }
+      Broken.isConfigSupported = (c) => (h265(c.codec) ? Promise.resolve({ supported: true, config: c }) : Real.isConfigSupported(c));
+      window.VideoDecoder = Broken;
+      const t = MediaSource.isTypeSupported.bind(MediaSource);
+      MediaSource.isTypeSupported = (x) => (/hvc1|hev1/.test(x) ? false : t(x));
+    };
+    const paneState = (p, id) => p.evaluate((cid) => {
+      const c = window.__claudiferGrid.getPane(cid)?._client;
+      return c && { compat: c._compat, onCopy: c._onCopy, fourCC: c._videoFourCC, frames: c._stats.framesRendered, mse: !!c._mse, error: c._lastDecoderError,
+        memory: localStorage.getItem('looky.h264Copy') };
+    }, id);
+    const copies = async () => ((await api('GET', '/api/stats')).sessions || []).filter((x) => x.compat && x.state !== 'idle');
+    {
+      const { p, ctx, errors } = await open('/camera-view.html?layout=compat', { init: broken });
+      await p.waitForTimeout(6000);
+      const st = await paneState(p, 'hevc'), tone = await paneState(p, 'tone0');
+      check('H.264 copy: H.265 fails on WebCodecs and <video> → the pane plays the copy', st.onCopy && st.fourCC === 'avc1' && st.frames > 20 && /hvc1/.test(st.memory || ''), JSON.stringify(st));
+      check('H.264 copy: the H.264 pane on the same page stays on its own stream', !tone.compat && !tone.onCopy && tone.frames > 20, JSON.stringify(tone));
+      const rows = await copies();
+      check('H.264 copy: /api/stats shows one copy row for the camera', rows.length === 1 && rows[0].cameraId === 'hevc' && rows[0].videoCodec === 'h264', JSON.stringify(rows.map((r) => [r.cameraId, r.state, r.videoCodec, r.addedDelayMs, r.cpuPct])));
+      // Reload: remembered for a day, so the copy is asked for at once.
+      const t0 = Date.now();
+      await p.reload();
+      let again = null;
+      for (let i = 0; i < 40; i++) { await p.waitForTimeout(250); again = await paneState(p, 'hevc'); if (again?.frames > 0) break; }
+      check('H.264 copy: remembered: after a reload the copy plays without a failed decode first', again.onCopy && again.frames > 0 && !again.error, `${Date.now() - t0} ms; ${JSON.stringify(again)}`);
+      check('H.264 copy: no page errors', errors.length === 0, errors.join(' | '));
+      await ctx.close();
+    }
+    {
+      const { p, ctx } = await open('/camera-view.html?layout=compat&decoder=webcodecs', { init: broken });
+      await p.waitForTimeout(4000);
+      const st = await paneState(p, 'hevc');
+      check('H.264 copy: ?decoder=webcodecs never asks for it', !st.compat && !st.onCopy && st.frames === 0, JSON.stringify(st));
+      await ctx.close();
+    }
+    {
+      const { p, ctx } = await open('/camera-view.html?layout=compat&decoder=h264');
+      const st = await paneState(p, 'hevc'), tone = await paneState(p, 'tone0');
+      check('H.264 copy: ?decoder=h264 forces it (H.265 camera on the copy, H.264 camera as it is)', st.onCopy && st.fourCC === 'avc1' && st.frames > 0 && tone.compat && !tone.onCopy && tone.frames > 0, JSON.stringify({ st, tone }));
+      await ctx.close();
+    }
+    {
+      // A capable browser (this Chromium, if it decodes H.265 at all) never asks; nothing to check if it can't.
+      const { p, ctx } = await open('/camera-view.html?layout=compat');
+      await p.waitForTimeout(2000);
+      const st = await paneState(p, 'hevc');
+      if (st.fourCC === 'hvc1' && st.frames > 0) check('H.264 copy: a browser that decodes H.265 never asks for the copy', !st.compat && !st.onCopy, JSON.stringify(st));
+      else console.log(`INFO  this Chromium does not decode H.265 itself (${JSON.stringify(st)}); the capable-browser check ran on the H.264 pane above`);
+      await ctx.close();
+    }
+    {
+      // The cap: no copy may run.  The pane says so in plain words instead of staying black.
+      const t0 = Date.now();
+      check('H.264 copy: idle stop: the copy stops once nobody watches it (idleTimeoutMs, 30 s by default)', await p0Wait(api, 40000), `${Math.round((Date.now() - t0) / 1000)} s after the last page closed`);
+      await api('PUT', '/api/settings', { compat: { maxCopies: 0 } });
+      const { p, ctx } = await open('/camera-view.html?layout=compat&decoder=h264');
+      const text = await cover(p, 'hevc');
+      check('H.264 copy: at the cap the pane says why (no black pane)', /can.t play H\.265 video, and the server is already converting as many cameras as it can/.test(text), text || 'no cover');
+      // Room again: the pane's next ask (every 20 s) gets the copy, and the cover goes with the first picture.
+      await api('PUT', '/api/settings', { compat: { maxCopies: 8 } });
+      await p.waitForTimeout(23000);
+      const after = await cover(p, 'hevc'), st = await paneState(p, 'hevc');
+      const retry = await p.evaluate(() => !!window.__claudiferGrid.getPane('hevc')._client._compatRetryTimer);
+      check('H.264 copy: once there is room the copy plays, the cover goes and the asking stops', after === '' && st.onCopy && st.frames > 0 && !retry, JSON.stringify({ after, st, retry }));
+      await ctx.close();
+    }
+    await api('DELETE', '/api/layouts/compat');
+    await api('DELETE', '/api/cameras/hevc');
+  }
   await browser.close();
   const failed = results.filter((x) => !x).length;
   console.log(`\n${results.length - failed}/${results.length} checks passed`);
