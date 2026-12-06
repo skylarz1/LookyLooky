@@ -872,6 +872,12 @@ class StreamSession {
       this.manager.onSessionLive(this);
     }
     const msg = P.videoChunk(pts, isKey, data);
+    // When each frame went out, while an H.264 copy follows: it reports the delay it adds (compat-copy.js).
+    if (this.followers.size) {
+      if (!this.sentAt) this.sentAt = new Map();
+      this.sentAt.set(Math.round(pts / 1000), nowUs());
+      if (this.sentAt.size > 150) this.sentAt.delete(this.sentAt.keys().next().value);
+    }
     this.stats.frames++;
     this.stats.bytesIn += data.length;
     // How far behind the server clock this frame's PTS is as it goes out.
@@ -883,7 +889,7 @@ class StreamSession {
     if (isKey) { this.gop = []; this.gopRaw = []; this.gopBytes = 0; this.gopOverflow = false; }
     if (!this.gopOverflow) {
       this.gop.push(msg);
-      if (frag) this.gopRaw.push(frag.raw);
+      if (frag) this.gopRaw.push({ raw: frag.raw, pts });
       this.gopBytes += msg.length + (frag ? frag.raw.length : 0);
       if (this.gopBytes > GOP_MAX_BYTES || this.gop.length > GOP_MAX_FRAMES) {
         this.gopOverflow = true; this.gop = []; this.gopRaw = [];
@@ -891,7 +897,7 @@ class StreamSession {
     }
 
     for (const c of this.clients) c.sendVideo(msg, isKey, this);
-    if (frag) for (const r of this.rawConsumers) r.onFragment?.(frag.raw, frag.hasKey);
+    if (frag) for (const r of this.rawConsumers) r.onFragment?.(frag.raw, frag.hasKey, pts);
   }
 
   _onAudioInit(track) {
@@ -941,7 +947,7 @@ class StreamSession {
     this.ensureRunning();
     if (this.initRaw) {
       r.onInit?.(this.initRaw);
-      for (const f of this.gopRaw) r.onFragment?.(f, false);
+      for (const f of this.gopRaw) r.onFragment?.(f.raw, false, f.pts);
     }
   }
 

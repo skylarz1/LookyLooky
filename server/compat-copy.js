@@ -18,9 +18,13 @@
  *     at the source's next keyframe, its problems are passed on as they are.
  *   - Audio is not re-encoded: the copy's viewers get the source's own
  *     audio messages (StreamSession.followers).
- *   - Video timestamps stay on the source's clock (-copyts, then the source
- *     pipeline's offset), so A/V sync holds and the viewers' delay reports
- *     include the time the encoder takes.
+ *   - Video timestamps stay on the source's clock: each frame the encoder
+ *     puts out takes the server PTS of the frame it was made from (the
+ *     lowest PTS still waiting: one frame out per frame in, in presentation
+ *     order).  So A/V sync holds and the viewers' delay reports include the
+ *     time the encoder takes.  (FFmpeg's own -copyts timestamps are not
+ *     enough: it smooths a jump in the source's timestamps away, measured at
+ *     a file loop, and the copy then drifts off the audio.)
  *
  * At most settings.compat.maxCopies run at once (CameraManager.compatSession).
  */
@@ -62,6 +66,7 @@ class CompatPipeline extends EventEmitter {
     this.startedAt = Date.now();
     this.stderrTail = '';
     this.offset = null;
+    this.pending = [];          // server PTS of the frames fed and not yet put out, ascending
   }
 
   start() {
@@ -72,11 +77,18 @@ class CompatPipeline extends EventEmitter {
     const v = s.manager.variantInfo(s.cameraId, s.label) || {};
     const maxWidth = Number(c.maxWidth) || 1280;
     const fps = v.fps || (src && src._bpsSample.fps) || 15;
-    const inKbps = src && src._bpsSample.inBps ? (src._bpsSample.inBps * 8) / 1000 : 0;
-    // Not measured yet: about 0.1 bit per pixel and frame of the output size.
+    // The source's bitrate: measured (every 2 s), or else from its cached GOP,
+    // or else about 0.1 bit per pixel and frame of the output size.
+    let inKbps = src && src._bpsSample.inBps ? (src._bpsSample.inBps * 8) / 1000 : 0;
+    const gop = src ? src.gop : [];
+    if (!inKbps && gop.length > 4) {
+      const ptsOf = (m) => Number(m.readBigInt64LE(3));
+      const sec = (ptsOf(gop[gop.length - 1]) - ptsOf(gop[0])) / 1e6;
+      if (sec >= 0.25) inKbps = (gop.reduce((n, m) => n + m.length, 0) * 8) / 1000 / sec;
+    }
     const w = Math.min(v.width || 1280, maxWidth);
     const h = (v.height || 720) * (w / (v.width || 1280));
-    const kbps = inKbps > 0 ? inKbps * 1.25 : (w * h * fps * 0.1) / 1000;
+    const kbps = (inKbps > 0 ? inKbps : (w * h * fps * 0.1) / 1000) * 1.25;
     const args = compatArgs({ fps, maxWidth, kbps });
     s.log(`spawn H.264 copy (${v.videoCodec || 'source'} ${v.width || '?'}x${v.height || '?'} -> h264, max ${Math.round(kbps)} kbps)`);
     const proc = spawn(settings.ffmpeg.path || 'ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -92,8 +104,7 @@ class CompatPipeline extends EventEmitter {
       let first = true;
       for (const smp of f.samples) {
         if (smp.kind !== 'video') continue;
-        if (this.offset === null) this.offset = this._offsetFor(smp.ptsUs);
-        this.emit('video-sample', smp.ptsUs + this.offset, smp.isKey, smp.data, first ? f : null);
+        this.emit('video-sample', this._serverPts(smp.ptsUs), smp.isKey, smp.data, first ? f : null);
         first = false;
       }
     });
@@ -110,11 +121,18 @@ class CompatPipeline extends EventEmitter {
     proc.stdin.write(this.init);
   }
 
+  /** The server PTS of the next frame out: the lowest one fed and not yet put out. */
+  _serverPts(ptsUs) {
+    if (this.pending.length) return this.pending.shift();
+    // Fed without a PTS (should not happen): FFmpeg's own, on the source's clock.
+    if (this.offset === null) this.offset = this._offsetFor(ptsUs);
+    return ptsUs + this.offset;
+  }
+
   /**
    * With -copyts the copy's PTS are the source FFmpeg's, so the source
-   * pipeline's offset puts them on the server clock, the same as the
-   * passthrough frames and the audio.  Should that not hold (an FFmpeg that
-   * shifts timestamps after all), fall back to "now", as Pipeline does.
+   * pipeline's offset puts them on the server clock.  Should that not hold,
+   * fall back to "now", as Pipeline does.
    */
   _offsetFor(ptsUs) {
     const off = this.source && this.source.videoOffset;
@@ -123,9 +141,16 @@ class CompatPipeline extends EventEmitter {
     return nowUs() - ptsUs;
   }
 
-  write(frag) {
+  write(frag, pts) {
     const p = this.proc;
     if (!p || this.exited || !p.stdin.writable) return;
+    if (pts !== undefined) {
+      // Sorted insert (a source with B-frames feeds them out of order); bounded, should frames ever go missing.
+      let i = this.pending.length;
+      while (i > 0 && this.pending[i - 1] > pts) i--;
+      this.pending.splice(i, 0, pts);
+      if (this.pending.length > 300) this.pending.shift();
+    }
     if (p.stdin.writableLength > STDIN_MAX) {
       this.stderrTail += '\nThe H.264 copy cannot keep up';
       this.kill(true);
@@ -156,7 +181,7 @@ class CompatSession extends StreamSession {
     this.attached = false;
     this._raw = {
       onInit: (init) => this._startEncoder(init),
-      onFragment: (frag) => { if (this.active) this.active.write(frag); },
+      onFragment: (frag, hasKey, pts) => { if (this.active) this.active.write(frag, pts); },
       onReset: () => this._sourceReset(),
       onProblem: (p) => this._sourceProblem(p),
     };
@@ -213,6 +238,7 @@ class CompatSession extends StreamSession {
     }
     if (this.state === 'failed') return;
     this.state = 'starting';
+    this.addedMs = null;
     this._startedAt = Date.now();
     if (this.src.audioTrack && !this.audioConfigMsg) this._onAudioInit(this.src.audioTrack);
     const p = new CompatPipeline(this, init, this.src.active);
@@ -230,6 +256,7 @@ class CompatSession extends StreamSession {
     if (p) { p.removeAllListeners(); p.kill(); }
     if (!this.attached) return;
     this._dropPicture();
+    this.addedMs = null;
     if (this.state !== 'failed') { this.state = 'starting'; this._startedAt = Date.now(); }
   }
 
@@ -274,6 +301,23 @@ class CompatSession extends StreamSession {
     }, Math.min(10000, 1000 * this.restarts.length));
   }
 
+  /**
+   * How much later than the source's each frame goes out (the same frame,
+   * by its PTS): a moving average for the statistics page, from 2 s after
+   * the copy went live (its first GOP is the source's cached one, encoded
+   * in a burst).
+   */
+  _onVideoSample(p, pts, isKey, data, frag) {
+    const sent = this.src.sentAt;
+    const ms = Math.round(pts / 1000);
+    const t = sent && (sent.get(ms) ?? sent.get(ms - 1) ?? sent.get(ms + 1));
+    if (t !== undefined && this.liveSince && Date.now() - this.liveSince > 2000) {
+      const d = (nowUs() - t) / 1000;
+      this.addedMs = this.addedMs == null ? d : this.addedMs * 0.95 + d * 0.05;
+    }
+    super._onVideoSample(p, pts, isKey, data, frag);
+  }
+
   /** A copy that gets the source's frames but puts nothing out is restarted. */
   _watchdog() {
     const p = this.active;
@@ -306,7 +350,7 @@ class CompatSession extends StreamSession {
       sourceCodec: this.src.track?.codec || this.manager.variantInfo(this.cameraId, this.label)?.videoCodec || null,
       sourceWidth: this.src.track?.width || null, sourceHeight: this.src.track?.height || null,
       // What the copy adds: how much later its frames go out than the source's.
-      addedDelayMs: this.ptsLagMs != null && this.src.ptsLagMs != null && this.state === 'live' ? Math.round(this.ptsLagMs - this.src.ptsLagMs) : null,
+      addedDelayMs: this.addedMs != null && this.state === 'live' ? Math.round(this.addedMs) : null,
     };
   }
 }

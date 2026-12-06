@@ -36,15 +36,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const OUT = path.join(__dirname, 'out');
 const FFMPEG = process.env.LOOKY_FFMPEG || 'ffmpeg';
 
-function makeFile(name, size, codec) {
+function makeFile(name, size, codec, secs = 20) {
   const file = path.join(OUT, name);
   if (fs.existsSync(file)) return file;
   const v = codec === 'hevc'
     ? ['-c:v', 'libx265', '-preset', 'fast', '-x265-params', 'keyint=30:min-keyint=30:bframes=0:log-level=error', '-tag:v', 'hvc1']
     : ['-c:v', 'libx264', '-preset', 'fast', '-g', '30', '-bf', '0'];
   execFileSync(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y',
-    '-f', 'lavfi', '-i', `testsrc2=size=${size}:rate=15`, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
-    '-t', '20', ...v, '-pix_fmt', 'yuv420p', '-b:v', '1500k', '-c:a', 'aac', '-b:a', '64k', '-shortest', file]);
+    '-f', 'lavfi', '-i', `testsrc2=size=${size}:rate=15,noise=alls=10:allf=t`, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+    '-t', String(secs), ...v, '-pix_fmt', 'yuv420p', '-b:v', size.startsWith('1280') ? '2000k' : '1000k', '-c:a', 'aac', '-b:a', '64k', '-shortest', file]);
   return file;
 }
 
@@ -105,9 +105,12 @@ function addedDelay(base, copy) {
 
 (async () => {
   fs.mkdirSync(OUT, { recursive: true });
+  // Sensor-like noise in every frame, so the CPU figures are not those of a flat test card.
   const h265 = makeFile('compat-hevc-704x480.mp4', '704x480', 'hevc');
   const h265hd = makeFile('compat-hevc-1280x720.mp4', '1280x720', 'hevc');
   const h264 = makeFile('compat-h264-704x480.mp4', '704x480', 'h264');
+  // 3 s, looped: at each loop the source's timestamps jump a little (audio and video lengths differ).
+  const loop = makeFile('compat-hevc-loop.mp4', '352x240', 'hevc', 3);
 
   const args = compatArgs({ fps: 15, maxWidth: 1280, kbps: 1000 });
   check('encoder args: ultrafast, zerolatency, no B-frames, keyframe every second, width capped, copyts',
@@ -116,7 +119,7 @@ function addedDelay(base, copy) {
 
   const settings = deepMerge(DEFAULT_SETTINGS, { ffmpeg: { idleTimeoutMs: 2000 }, compat: { maxCopies: 1 } });
   const cam = (id, url) => ({ id, name: id, enabled: true, sources: [{ label: 'main', url }] });
-  const store = { settings, cameras: [cam('c265', h265), cam('c265hd', h265hd), cam('c264', h264)], saveCameras() {} };
+  const store = { settings, cameras: [cam('c265', h265), cam('c265hd', h265hd), cam('c264', h264), cam('cloop', loop)], saveCameras() {} };
   const mgr = new CameraManager(store);
   const hub = new StreamHub(mgr);
   mgr.hub = hub;
@@ -148,7 +151,8 @@ function addedDelay(base, copy) {
     const cpu704 = cs?.active?.proc ? await cpuOf(cs.active.proc.pid, 10000) : null;
     console.log(`INFO  CPU of one copy, 704x480 H.265 -> H.264 at 15 fps: ${cpu704 == null ? 'n/a (no /proc)' : cpu704 + ' % of one core'} (${os.cpus().length} cores: ${os.cpus()[0]?.model})`);
     const info = mgr.stats().sessions.find((x) => x.compat);
-    check('statistics: the copy is its own row, marked compat, with codec and size', !!info && info.videoCodec === 'h264' && info.sourceCodec === 'hevc' && info.width === 704,
+    check('statistics: the copy is its own row, marked compat, with codec, size and the delay it adds', !!info && info.videoCodec === 'h264' && info.sourceCodec === 'hevc' && info.width === 704
+      && info.addedDelayMs > 0 && Math.abs(info.addedDelayMs - d.p50) < 50,
       info && JSON.stringify({ variant: info.variant, state: info.state, videoCodec: info.videoCodec, sourceCodec: info.sourceCodec, width: info.width, addedDelayMs: info.addedDelayMs, cpuPct: info.cpuPct }));
 
     // ── shared, H.264 served as is, the cap ──
@@ -190,6 +194,15 @@ function addedDelay(base, copy) {
     mgr.sessions.get('c265/main')._setProblem(P.PROBLEM.NO_VIDEO, 'The camera stopped sending video', true);
     check('a problem of the source is sent to the copy\'s viewers', await until(() => c3.problems.includes('The camera stopped sending video'), 2000), JSON.stringify(c3.problems));
     await c3.close(); await plain.close(); await p264.close(); await c264.close();
+
+    // ── timestamps across a jump in the source's (a file loop) ──
+    const lp = viewer(port, { cameraId: 'cloop' });
+    await until(() => lp.chunks.length > 5);
+    const lc = viewer(port, { cameraId: 'cloop', compat: true });
+    await sleep(9000);
+    const dl = addedDelay(lp, lc);
+    check('copy frames keep the source timestamps across a timestamp jump (3 file loops)', dl.matched >= lc.chunks.length - 2, JSON.stringify(dl));
+    await lp.close(); await lc.close();
   } catch (err) {
     check('no exception', false, err.stack);
   } finally {

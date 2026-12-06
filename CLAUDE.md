@@ -122,9 +122,12 @@ test/network.js           unreachable cameras: the TCP knock, STREAM_PROBLEM, wa
   it, `?decoder=webcodecs|mse` never use it. The copy is a raw-fMP4 consumer
   of the passthrough session (no second camera connection, no restart of the
   passthrough FFmpeg), runs only while it has viewers, is shared, and at most
-  `compat.maxCopies` run (then `{type:'compat-full'}` and a cover). `-copyts`
-  plus the source pipeline's offset keeps its PTS on the source's clock, so
-  the source's own audio (`StreamSession.followers`) stays in sync. A source
+  `compat.maxCopies` run (then `{type:'compat-full'}` and a cover). Each
+  frame out takes the server PTS of the frame it came from (raw consumers
+  get the PTS with each fragment; lowest pending one = next out), so the
+  source's own audio (`StreamSession.followers`) stays in sync. Not FFmpeg's
+  `-copyts` alone: it smooths a jump in the input timestamps away and the
+  copy then drifts off the audio (seen at a file loop, `test/compat.js`). A source
   recycle restarts the copy (a short blip for copy viewers only). An H.264
   stream asked for compat is served as it is; a stream whose codec is not
   known yet (never probed, never played) gets a copy anyway.
