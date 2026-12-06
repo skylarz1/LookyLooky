@@ -187,7 +187,7 @@ const DVR_AUTH_RETRY_MS = 24 * 60 * 60 * 1000;
 /* --- Relay first --------------------------------------------------------- */
 /*
  * A source may also carry a `relayUrl`: the same stream re-served by a relay
- * on the server network (Watcha's go2rtc, rtsp://<relay>:8555/<name>).  The
+ * on the server network (for example go2rtc, rtsp://<relay>:8555/<name>).  The
  * relay pulls the camera once for everyone, so playing from it costs the
  * camera nothing.  Measured 2026-11-27: no audible delay against the camera
  * (under 1 ms), where a recorder adds about 25 ms.

@@ -318,7 +318,7 @@ Recordings and ONVIF keyframe requests still go to the camera itself.
 ### Relay first (relay → DVR → camera)
 
 A relay such as go2rtc pulls each camera once and re-serves it to everyone
-who asks (Watcha's go2rtc does this at `rtsp://<relay>:8555/<name>`). Give a
+who asks (a go2rtc relay does this at `rtsp://<relay>:8555/<name>`). Give a
 stream a **relay address** (camera dialog → *Stream addresses*, step 1 of each stream) and LookyLooky
 plays it from the relay first, then from the DVR address, then from the
 camera's own URL.
