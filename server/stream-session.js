@@ -242,7 +242,8 @@ class StreamSession {
     this.cameraId = cameraId;
     this.label = label;
     this.clients = new Set();       // viewer sockets (see ws-server.js)
-    this.rawConsumers = new Set();  // internal consumers of raw fMP4 (MJPEG)
+    this.rawConsumers = new Set();  // internal consumers of raw fMP4 (MJPEG, the H.264 copy)
+    this.followers = new Set();     // H.264 copies of this stream (compat-copy.js): they get its audio
     this.active = null;
     this.pending = null;            // recycle replacement, warming up
     this.state = 'idle';            // idle | starting | live | backoff | failed | stopped
@@ -635,6 +636,7 @@ class StreamSession {
       this.log(`giving up after ${this.restarts.length - 1} restarts`);
       this._broadcast(P.streamError(why), true);
       this._setProblem(kind, why, true);
+      for (const f of this.followers) { try { f._sourceFailed(why); } catch { /* the copy's problem */ } }
       this.stop('failed');
       this.manager.onSessionFailed(this, why);
       return;
@@ -735,7 +737,11 @@ class StreamSession {
       this.log(`trying the ${this._wantedVia() === 'relay' ? 'relay' : 'DVR'} again`);
       this._recycle();
     }
-    // bitrate / fps sample
+    this._sampleRates(now);
+  }
+
+  /** Bitrate / fps sample for the statistics page, every 2 s or more. */
+  _sampleRates(now) {
     const s = this._bpsSample, dt = (now - s.at) / 1000;
     if (dt >= 2) {
       s.bps = (this.stats.bytesOut - s.bytes) / dt; s.fps = (this.stats.frames - s.frames) / dt;
@@ -879,9 +885,12 @@ class StreamSession {
     const same = this.track && this.track.codecString === track.codecString && this.track.record.equals(track.record);
     this.track = track;
     this.initRaw = raw;
-    this.manager.updateVariant(this.cameraId, this.label, {
-      videoCodec: track.codec, width: track.width, height: track.height, codecString: track.codecString,
-    });
+    // (An H.264 copy describes itself, not the camera's stream.)
+    if (!this.compat) {
+      this.manager.updateVariant(this.cameraId, this.label, {
+        videoCodec: track.codec, width: track.width, height: track.height, codecString: track.codecString,
+      });
+    }
     if (!track.record) {
       this.lastError = `Unsupported video codec (${track.codec})`;
       this._broadcast(P.streamError(this.lastError), true);
@@ -941,6 +950,12 @@ class StreamSession {
       this.manager.onSessionLive(this);
     }
     const msg = P.videoChunk(pts, isKey, data);
+    // When each frame went out, while an H.264 copy follows: it reports the delay it adds (compat-copy.js).
+    if (this.followers.size) {
+      if (!this.sentAt) this.sentAt = new Map();
+      this.sentAt.set(Math.round(pts / 1000), nowUs());
+      if (this.sentAt.size > 150) this.sentAt.delete(this.sentAt.keys().next().value);
+    }
     this.stats.frames++;
     this.stats.bytesIn += data.length;
     // How far behind the server clock this frame's PTS is as it goes out.
@@ -952,7 +967,7 @@ class StreamSession {
     if (isKey) { this.gop = []; this.gopRaw = []; this.gopBytes = 0; this.gopOverflow = false; }
     if (!this.gopOverflow) {
       this.gop.push(msg);
-      if (frag) this.gopRaw.push(frag.raw);
+      if (frag) this.gopRaw.push({ raw: frag.raw, pts });
       this.gopBytes += msg.length + (frag ? frag.raw.length : 0);
       if (this.gopBytes > GOP_MAX_BYTES || this.gop.length > GOP_MAX_FRAMES) {
         this.gopOverflow = true; this.gop = []; this.gopRaw = [];
@@ -960,7 +975,7 @@ class StreamSession {
     }
 
     for (const c of this.clients) c.sendVideo(msg, isKey, this);
-    if (frag) for (const r of this.rawConsumers) r.onFragment?.(frag.raw, frag.hasKey);
+    if (frag) for (const r of this.rawConsumers) r.onFragment?.(frag.raw, frag.hasKey, pts);
   }
 
   _onAudioInit(track) {
@@ -968,12 +983,14 @@ class StreamSession {
     this.audioTrack = track;
     this.audioConfigMsg = P.audioConfig(track.channels, track.sampleRate, track.preSkip);
     for (const c of this.clients) if (c.configSent && c.audioMode === 'opus') c.send(this.audioConfigMsg);
+    for (const f of this.followers) f._onAudioInit(track);
   }
 
   _onAudioSample(pts, data) {
     if (!this.audioConfigMsg) return;
     const msg = P.audioChunk(pts, data);
     for (const c of this.clients) if (c.audioMode === 'opus') c.sendAudio(msg, this);
+    for (const f of this.followers) f._onAudioSample(pts, data);
   }
 
   _onPcm(pts, data) {
@@ -983,6 +1000,7 @@ class StreamSession {
       msg = msg || P.audioPcm(pts, PCM_RATE, 1, data);
       c.sendAudio(msg, this);
     }
+    for (const f of this.followers) f._onPcm(pts, data);
   }
 
   /* --- Consumers --------------------------------------------------------- */
@@ -1007,7 +1025,7 @@ class StreamSession {
     this.ensureRunning();
     if (this.initRaw) {
       r.onInit?.(this.initRaw);
-      for (const f of this.gopRaw) r.onFragment?.(f, false);
+      for (const f of this.gopRaw) r.onFragment?.(f.raw, false, f.pts);
     }
   }
 
@@ -1048,4 +1066,4 @@ class StreamSession {
   }
 }
 
-module.exports = { StreamSession, SOFT_CAP, HARD_CAP };
+module.exports = { StreamSession, Pipeline, SOFT_CAP, HARD_CAP, FMP4_FLAGS, nowUs };

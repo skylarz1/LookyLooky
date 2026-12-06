@@ -119,7 +119,7 @@ class Metrics {
 
     let viewers = 0, watching = 0, streams = 0;
     for (const v of this.hub.viewers) { viewers++; if (v.session) watching++; }
-    for (const s of this.manager.sessions.values()) if (s.state === 'live') streams++;
+    for (const s of this.manager.sessions.values()) if (s.state === 'live' && !s.compat) streams++;
     const mem = process.memoryUsage();
 
     this.latest = {

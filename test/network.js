@@ -483,6 +483,29 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         && onDvr.delivery === 'dvr' && /refused/.test(onDvr.relayError), JSON.stringify([onRelay, onDvr]));
     }
 
+    {
+      // An H.264 copy (compat-copy.js) is a raw consumer of the source: when the
+      // source moves down a step it is reset (and restarts at the next init),
+      // and its statistics row says where the source plays from now.
+      const { CompatSession } = require('../server/compat-copy');
+      const { m } = relaySession();
+      const seen = [];
+      m.rawConsumers.add({ onReset: () => seen.push('reset') });
+      const p = { relay: true }; m.active = p; m.state = 'live'; m.liveSince = Date.now() - 5000; m.lastVideoAt = Date.now();
+      m._onExit(p, 1, null, 'Connection refused');          // the quick retry
+      const p2 = { relay: true }; m.active = p2; m.state = 'starting';
+      m._onExit(p2, 1, null, 'Connection refused');         // down to the DVR
+      check('relay: an H.264 copy of the stream is reset at each relay failure, and stays attached to follow the next step',
+        seen.length === 2 && m.rawConsumers.size === 1 && m._wantedVia() === 'dvr', JSON.stringify(seen));
+      const cs = new CompatSession({ ...fake, camera: () => relayCam() }, 'r', 'sub', m);
+      clearInterval(cs.watchdog);
+      m.active = { dvr: true }; const onDvr = cs.info();
+      m.active = { relay: true }; const onRelay = cs.info();
+      check('relay: the statistics row of the H.264 copy follows its source (relay / DVR)',
+        onDvr.relayWanted === true && onDvr.relay === false && onDvr.dvr === true && onRelay.relay === true && onRelay.dvr === false,
+        JSON.stringify({ onDvr: [onDvr.relay, onDvr.dvr], onRelay: [onRelay.relay, onRelay.dvr] }));
+    }
+
     check('keepMulticast survives normaliseCamera',normaliseCamera({ id: 'k', name: 'K', sources: [{ url: 'rtsp://h/x', transport: 'multicast', keepMulticast: true }] }).sources[0].keepMulticast === true);
   } catch (err) {
     check('no exceptions', false, err.stack);

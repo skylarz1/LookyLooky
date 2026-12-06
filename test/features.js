@@ -11,6 +11,17 @@ const results = [];
 const check = (name, ok, detail = '') => { results.push(ok); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`); };
 const TONES = [300, 500, 700, 900];
 
+/** Wait (up to `ms`) until no H.264 copy runs any more: the idle stop after its last viewer left. */
+async function p0Wait(apiFn, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const rows = ((await apiFn('GET', '/api/stats')).sessions || []).filter((x) => x.compat && x.state !== 'idle');
+    if (!rows.length) return true;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return false;
+}
+
 async function api(method, path, body) {
   const r = await fetch(API + path, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
   return r.json().catch(() => ({}));
@@ -275,6 +286,240 @@ async function measureTones(p) {
   }
   await api('DELETE', '/api/layouts/neterr');
   for (const id of ['lost', 'shut']) await api('DELETE', `/api/cameras/${id}`);
+
+  // ── 11. Low-delay (desynchronized) canvas: a server setting, with ?desync=1 / ?desync=0 per page ──
+  // What is checked is the mode each pane ASKS the browser for.  Whether the
+  // screen then tears can only be judged by eye on a real display, and a
+  // browser may ignore the request (headless Chromium usually does): the
+  // "browser granted" value is printed, not asserted.
+  try {
+    // What every canvas on the page asked for and got: [{ asked, granted }]
+    const modes = (p) => p.evaluate(() => {
+      const grid = window.__claudiferGrid || window.__claudiferWall?.grid;
+      return [...grid._panes.values()].map((x) => {
+        const c = x._client; if (!c) return { asked: null };
+        const r = c._renderer || c;                       // full motion: its renderer; thumbnail: the client itself
+        return { asked: r.lowDelay, granted: r._ctx?.getContextAttributes?.().desynchronized };
+      });
+    });
+    const all = (m, want) => m.length > 0 && m.every((x) => x.asked === want);
+    const lowDelay = async () => (await api('GET', '/api/info')).webcodecs?.lowDelayCanvas;
+
+    await api('PUT', '/api/settings', { webcodecs: { lowDelayCanvas: false } });
+    check('low delay: off by default in /api/info', (await lowDelay()) === false);
+
+    // Dashboard with the setting off, then switch it on in the Settings dialog.
+    const d = await open('/cameras.html');
+    d.p.on('dialog', (dlg) => dlg.accept());                 // "Settings saved" alert
+    await d.p.selectOption('#layoutSelect', 'feat'); await d.p.waitForTimeout(4000);
+    const off = await modes(d.p);
+    check('low delay: setting off → panes draw in normal canvas mode', all(off, false), JSON.stringify(off));
+    await d.p.click('button[title="Settings"]'); await d.p.waitForTimeout(800);
+    await d.p.click('.stab[data-tab="streaming"]');
+    const help = (await d.p.textContent('#setWcLowDelayCanvasHelp')).replace(/\s+/g, ' ');
+    const box = await d.p.isChecked('#setWcLowDelayCanvas');
+    check('low delay: Settings shows the checkbox, unchecked, with its explanation',
+      box === false && /one screen frame less video delay/.test(help) && /may tear/.test(help) && /No effect on sound/.test(help) && /reloaded/.test(help) && /\?desync=1/.test(help) && /\?desync=0/.test(help), help);
+    await d.p.check('#setWcLowDelayCanvas');
+    await d.p.click('#settingsModal button:has-text("Save")'); await d.p.waitForTimeout(1500);
+    const saved = (await api('GET', '/api/settings')).webcodecs?.lowDelayCanvas;
+    check('low delay: Save stores it and /api/info reports it', saved === true && (await lowDelay()) === true, `settings ${saved}`);
+    check('low delay (dashboard): no page errors', d.errors.length === 0, d.errors.join(' | '));
+    await d.ctx.close();
+
+    // Pages loaded from now on use it: dashboard (dialog shows it checked), view page, wall.
+    const d2 = await open('/cameras.html');
+    await d2.p.selectOption('#layoutSelect', 'feat'); await d2.p.waitForTimeout(4000);
+    const on = await modes(d2.p);
+    await d2.p.click('button[title="Settings"]'); await d2.p.waitForTimeout(800);
+    const boxOn = await d2.p.isChecked('#setWcLowDelayCanvas');
+    check('low delay: setting on → after a reload the dashboard asks for the low-delay canvas', all(on, true) && boxOn === true, `${JSON.stringify(on)} checkbox ${boxOn}`);
+    console.log(`      (browser granted desynchronized: ${JSON.stringify(on.map((x) => x.granted))})`);
+    await d2.ctx.close();
+
+    const v = await open('/camera-view.html?layout=feat');
+    const view = await modes(v.p);
+    check('low delay: setting on → the view page asks for it too', all(view, true), JSON.stringify(view));
+    check('low delay (view): pictures still play, no page errors',
+      (await v.p.evaluate(() => [...window.__claudiferGrid._panes.values()].every((x) => x._client.getStats().framesRendered > 0))) && v.errors.length === 0, v.errors.join(' | '));
+    await v.ctx.close();
+
+    const w = await open('/wall.html?layout=feat', { viewport: { width: 1024, height: 768 } });
+    const wall = await modes(w.p);
+    check('low delay: setting on → the wall asks for it (main pane and thumbnails)', all(wall, true), JSON.stringify(wall));
+    await w.ctx.close();
+
+    // Per-page overrides, both ways.
+    const v0 = await open('/camera-view.html?layout=feat&desync=0');
+    const forcedOff = await modes(v0.p);
+    check('low delay: ?desync=0 turns it off for that page while the setting is on', all(forcedOff, false), JSON.stringify(forcedOff));
+    await v0.ctx.close();
+
+    await api('PUT', '/api/settings', { webcodecs: { lowDelayCanvas: false } });
+    const v1 = await open('/camera-view.html?layout=feat&desync=1');
+    const forcedOn = await modes(v1.p);
+    check('low delay: ?desync=1 turns it on for that page while the setting is off', all(forcedOn, true), JSON.stringify(forcedOn));
+    await v1.ctx.close();
+  } catch (err) {
+    check('low delay: test ran to the end', false, err.message);
+  } finally {
+    await api('PUT', '/api/settings', { webcodecs: { lowDelayCanvas: false } });   // leave the instance as found
+  }
+
+  // ── 12. The H.264 copy, for a browser that can't decode H.265 (server/compat-copy.js) ──
+  // Needs an H.265 file inside the instance, e.g. made there with
+  //   ffmpeg -f lavfi -i testsrc2=size=704x480:rate=15 -f lavfi -i sine -t 20 -c:v libx265 -tag:v hvc1 -c:a aac /data/hevc.mp4
+  // and LOOKY_HEVC_FILE=/data/hevc.mp4.  The "broken" browser is the Windows 10 Chrome of issue 29:
+  // WebCodecs says it supports H.265, then every decode fails; <video> says no to H.265.
+  const HEVC = process.env.LOOKY_HEVC_FILE;
+  if (!HEVC) console.log('SKIP  H.264 copy checks: set LOOKY_HEVC_FILE to an H.265 file inside the instance');
+  else {
+    await api('POST', '/api/cameras', { id: 'hevc', name: 'HEVC', group: 'Feature test', force: true, sources: [{ label: 'main', url: HEVC }] });
+    await api('POST', '/api/layouts', { id: 'compat', name: 'compat', gridType: '2x2', slots: { 0: { cameraId: 'hevc' }, 1: { cameraId: 'tone0' } } });
+    const broken = () => {
+      const Real = window.VideoDecoder;
+      const h265 = (c) => /^(hvc1|hev1)/.test(c || '');
+      class Broken extends Real {
+        constructor(init) { super(init); this._onErr = init.error; }
+        configure(c) { this._fake = h265(c.codec); if (!this._fake) super.configure(c); }
+        get state() { return this._fake ? (this._dead ? 'closed' : 'configured') : super.state; }
+        get decodeQueueSize() { return this._fake ? 0 : super.decodeQueueSize; }
+        decode(chunk) {
+          if (!this._fake) { super.decode(chunk); return; }
+          if (this._dead) return;
+          this._dead = true;
+          setTimeout(() => this._onErr(new DOMException('Decoding error.', 'EncodingError')), 5);
+        }
+        close() { this._dead = true; try { super.close(); } catch { /* never configured */ } }
+      }
+      Broken.isConfigSupported = (c) => (h265(c.codec) ? Promise.resolve({ supported: true, config: c }) : Real.isConfigSupported(c));
+      window.VideoDecoder = Broken;
+      const t = MediaSource.isTypeSupported.bind(MediaSource);
+      MediaSource.isTypeSupported = (x) => (/hvc1|hev1/.test(x) ? false : t(x));
+    };
+    const paneState = (p, id) => p.evaluate((cid) => {
+      const c = window.__claudiferGrid.getPane(cid)?._client;
+      return c && { compat: c._compat, onCopy: c._onCopy, fourCC: c._videoFourCC, frames: c._stats.framesRendered, mse: !!c._mse, error: c._lastDecoderError,
+        memory: localStorage.getItem('looky.h264Copy') };
+    }, id);
+    const copies = async () => ((await api('GET', '/api/stats')).sessions || []).filter((x) => x.compat && x.state !== 'idle');
+    {
+      const { p, ctx, errors } = await open('/camera-view.html?layout=compat', { init: broken });
+      await p.waitForTimeout(6000);
+      const st = await paneState(p, 'hevc'), tone = await paneState(p, 'tone0');
+      check('H.264 copy: H.265 fails on WebCodecs and <video> → the pane plays the copy', st.onCopy && st.fourCC === 'avc1' && st.frames > 20 && /hvc1/.test(st.memory || ''), JSON.stringify(st));
+      check('H.264 copy: the H.264 pane on the same page stays on its own stream', !tone.compat && !tone.onCopy && tone.frames > 20, JSON.stringify(tone));
+      const rows = await copies();
+      check('H.264 copy: /api/stats shows one copy row for the camera', rows.length === 1 && rows[0].cameraId === 'hevc' && rows[0].videoCodec === 'h264', JSON.stringify(rows.map((r) => [r.cameraId, r.state, r.videoCodec, r.addedDelayMs, r.cpuPct])));
+      // Reload: remembered for a day, so the copy is asked for at once.
+      const t0 = Date.now();
+      await p.reload();
+      let again = null;
+      for (let i = 0; i < 40; i++) { await p.waitForTimeout(250); again = await paneState(p, 'hevc'); if (again?.frames > 0) break; }
+      check('H.264 copy: remembered: after a reload the copy plays without a failed decode first', again.onCopy && again.frames > 0 && !again.error, `${Date.now() - t0} ms; ${JSON.stringify(again)}`);
+      check('H.264 copy: no page errors', errors.length === 0, errors.join(' | '));
+      await ctx.close();
+    }
+    {
+      const { p, ctx } = await open('/camera-view.html?layout=compat&decoder=webcodecs', { init: broken });
+      await p.waitForTimeout(4000);
+      const st = await paneState(p, 'hevc');
+      check('H.264 copy: ?decoder=webcodecs never asks for it', !st.compat && !st.onCopy && st.frames === 0, JSON.stringify(st));
+      await ctx.close();
+    }
+    {
+      const { p, ctx } = await open('/camera-view.html?layout=compat&decoder=h264');
+      const st = await paneState(p, 'hevc'), tone = await paneState(p, 'tone0');
+      check('H.264 copy: ?decoder=h264 forces it (H.265 camera on the copy, H.264 camera as it is)', st.onCopy && st.fourCC === 'avc1' && st.frames > 0 && tone.compat && !tone.onCopy && tone.frames > 0, JSON.stringify({ st, tone }));
+      await ctx.close();
+    }
+    {
+      // A capable browser (this Chromium, if it decodes H.265 at all) never asks; nothing to check if it can't.
+      const { p, ctx } = await open('/camera-view.html?layout=compat');
+      await p.waitForTimeout(2000);
+      const st = await paneState(p, 'hevc');
+      if (st.fourCC === 'hvc1' && st.frames > 0) check('H.264 copy: a browser that decodes H.265 never asks for the copy', !st.compat && !st.onCopy, JSON.stringify(st));
+      else console.log(`INFO  this Chromium does not decode H.265 itself (${JSON.stringify(st)}); the capable-browser check ran on the H.264 pane above`);
+      await ctx.close();
+    }
+    {
+      // The cap: no copy may run.  The pane says so in plain words instead of staying black.
+      const t0 = Date.now();
+      check('H.264 copy: idle stop: the copy stops once nobody watches it (idleTimeoutMs, 30 s by default)', await p0Wait(api, 40000), `${Math.round((Date.now() - t0) / 1000)} s after the last page closed`);
+      await api('PUT', '/api/settings', { compat: { maxCopies: 0 } });
+      const { p, ctx } = await open('/camera-view.html?layout=compat&decoder=h264');
+      const text = await cover(p, 'hevc');
+      check('H.264 copy: at the cap the pane says why (no black pane)', /can.t play H\.265 video, and the server is already converting as many cameras as it can/.test(text), text || 'no cover');
+      // Room again: the pane's next ask (every 20 s) gets the copy, and the cover goes with the first picture.
+      await api('PUT', '/api/settings', { compat: { maxCopies: 8 } });
+      await p.waitForTimeout(23000);
+      const after = await cover(p, 'hevc'), st = await paneState(p, 'hevc');
+      const retry = await p.evaluate(() => !!window.__claudiferGrid.getPane('hevc')._client._compatRetryTimer);
+      check('H.264 copy: once there is room the copy plays, the cover goes and the asking stops', after === '' && st.onCopy && st.frames > 0 && !retry, JSON.stringify({ after, st, retry }));
+      await ctx.close();
+    }
+    await api('DELETE', '/api/layouts/compat');
+    await api('DELETE', '/api/cameras/hevc');
+  }
+  // ── 12. Relay first: each stream's addresses in order in the camera dialog, and where it plays from ──
+  // The relay address is a closed port inside the instance: the relay fails,
+  // gets its one quick retry, and the stream plays from the camera.  (A relay
+  // that comes back is covered by test/network.js and the run on the test host.)
+  try {
+    await api('POST', '/api/cameras', { id: 'relayc', name: 'Relay test', group: 'Feature test', force: true,
+      sources: [{ label: 'main', url: 'test:640x360@25?tone=400', relayUrl: 'rtsp://127.0.0.1:1/relayc' },
+        { label: 'sub', url: 'test:320x180@25?tone=400', relayUrl: 'rtsp://127.0.0.1:1/relayc_sub' }] });
+    await api('POST', '/api/layouts', { id: 'relayl', name: 'relayl', gridType: '2x2', slots: { 0: { cameraId: 'relayc' } } });
+    // A viewer of the substream (a small pane): relay refused, 2 s, refused again, then the camera plays.
+    const v = await open('/camera-view.html?layout=relayl');
+    await v.p.waitForTimeout(4000);
+    const d = await open('/cameras.html');
+    const dialogs = []; d.p.on('dialog', (dlg) => { dialogs.push(dlg.message()); dlg.accept(); });
+    await d.p.evaluate(() => showAddModal('relayc')); await d.p.waitForTimeout(1500);
+    const form = await d.p.evaluate(() => ({
+      order: [...document.querySelectorAll('#camSourceOrder fieldset')].map((f) => [f.dataset.variant, ...[...f.querySelectorAll('input')].map((i) => i.id)]),
+      steps: [...document.querySelectorAll('#camSourceOrder fieldset[data-variant="main"] .src-step-name')].map((x) => x.textContent),
+      hint: document.getElementById('camSourceOrderHint').textContent,
+      relay: document.getElementById('camSubRelayUrl').value, cam: document.getElementById('camSubUrl').value,
+      nowSub: document.getElementById('camNowSub').textContent, nowSubWarn: document.getElementById('camNowSub').classList.contains('warn'),
+    }));
+    check('relay: the camera dialog lists each stream\'s addresses in the order tried (relay, recorder, camera)',
+      JSON.stringify(form.order) === JSON.stringify([['main', 'camRelayUrl', 'camDvrUrl', 'camUrl'], ['sub', 'camSubRelayUrl', 'camSubDvrUrl', 'camSubUrl']])
+      && /Relay/.test(form.steps[0]) && /Recorder/.test(form.steps[1]) && /Camera/.test(form.steps[2])
+      && /first address below that works: the relay, then the recorder \(DVR\), then the camera itself/.test(form.hint), JSON.stringify(form));
+    check('relay: the dialog shows the saved addresses and that the substream plays from the camera, not the relay',
+      form.relay === 'rtsp://127.0.0.1:1/relayc_sub' && form.cam === 'test:320x180@25?tone=400' && /playing from the camera now/.test(form.nowSub) && form.nowSubWarn, JSON.stringify(form));
+    // Change the main stream's relay address in the dialog and save: the stream test fails on it, "Save anyway" keeps it.
+    await d.p.fill('#camRelayUrl', 'rtsp://127.0.0.1:1/relayc_new');
+    await d.p.click('#saveBtn'); await d.p.waitForTimeout(15000);
+    const saved = (await api('GET', '/api/cameras/relayc')).sources || [];
+    check('relay: a relay address typed in the dialog is tested first and saved after "Save anyway"',
+      dialogs.some((m) => /Main stream: Relay address:/.test(m) && /Save anyway/.test(m)) && saved.find((x) => x.label === 'main')?.relayUrl === 'rtsp://127.0.0.1:1/relayc_new'
+      && saved.find((x) => x.label === 'sub')?.relayUrl === 'rtsp://127.0.0.1:1/relayc_sub', JSON.stringify({ dialogs, saved: saved.map((x) => [x.label, x.relayUrl]) }));
+    check('relay (dialog): no page errors', d.errors.length === 0, d.errors.join(' | '));
+    await d.ctx.close();
+    // The statistics page: Via says the substream is on the camera because the relay is not playing.
+    await v.ctx.close();
+    const v2 = await open('/camera-view.html?layout=relayl');   // the save restarted the camera
+    await v2.p.waitForTimeout(4000);
+    const st = await open('/stats.html');
+    await st.p.waitForTimeout(3000);
+    const via = await st.p.evaluate(() => {
+      const row = [...document.querySelectorAll('tr')].find((r) => r.cells.length > 4 && /Relay test/.test(r.cells[0].textContent) && /sub/.test(r.cells[1].textContent));
+      return row ? { text: row.cells[3].textContent.trim(), title: row.cells[3].querySelector('span')?.title || '' } : null;
+    });
+    const api1 = ((await api('GET', '/api/stats')).sessions || []).find((x) => x.cameraId === 'relayc' && x.variant === 'sub' && !x.compat);
+    check('relay: statistics Via says "camera, not relay", with the reason on hover; /api/stats agrees',
+      via && via.text === 'camera, not relay' && /relay/i.test(via.title) && api1 && api1.relayWanted && !api1.relay && api1.relayGraces >= 1 && api1.relayFallbacks >= 1,
+      JSON.stringify({ via, api: api1 && { relay: api1.relay, relayError: api1.relayError, graces: api1.relayGraces, fallbacks: api1.relayFallbacks } }));
+    check('relay (stats): no page errors', st.errors.length === 0, st.errors.join(' | '));
+    await st.ctx.close(); await v2.ctx.close();
+  } catch (err) {
+    check('relay: no exception', false, err.stack);
+  } finally {
+    await api('DELETE', '/api/layouts/relayl');
+    await api('DELETE', '/api/cameras/relayc');
+  }
   await browser.close();
   const failed = results.filter((x) => !x).length;
   console.log(`\n${results.length - failed}/${results.length} checks passed`);

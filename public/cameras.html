@@ -326,6 +326,15 @@
     .discover-card .discover-sub-btn { float: right; font-size: 11px; padding: 2px 9px; }
     .discover-card .profile-mc { font-size: 11px; color: var(--accent); margin-top: 3px; }
     .mc-hint { font-size: 11px; color: var(--text-dim); margin-top: 5px; line-height: 1.4; }
+    /* Camera dialog: each stream's addresses in the order they are tried (relay, recorder, camera). */
+    .src-order { border: 1px solid var(--border, #333); border-radius: 6px; padding: 6px 10px 8px; margin: 8px 0 0; }
+    .src-order legend { font-size: 13px; padding: 0 4px; }
+    .src-order .src-order-note { font-size: 11px; color: var(--text-dim); }
+    .form-group .src-order label.src-step { display: flex; align-items: center; gap: 8px; margin: 4px 0 0; }
+    .src-order .src-step-name { flex: 0 0 120px; font-size: 12px; }
+    .src-order .src-step input { flex: 1 1 auto; min-width: 0; }
+    .src-now { font-size: 11px; font-weight: 600; color: var(--green, #34d399); }
+    .src-now.warn { color: var(--yellow, #f59e0b); }
     .discover-role {
       display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 3px;
       font-size: 10px; font-weight: 600; letter-spacing: 0.4px; text-transform: uppercase;
@@ -584,6 +593,7 @@
     }
     body.fullscreen-mode .app-container {
       height: 100vh;
+      height: 100dvh; /* the height Safari shows; see the body rule in camera-viewer.css */
     }
     /* No outer padding, half-size inner gaps */
     body.fullscreen-mode .grid {
@@ -931,13 +941,28 @@
           <input id="camGroup" placeholder="e.g. Main Hall" list="camGroupOptions" />
           <datalist id="camGroupOptions"></datalist>
         </div>
-        <div class="form-group">
-          <label>Main Stream URL <span style="font-size:11px;color:var(--text-dim);">(used for fullscreen / large panes)</span></label>
-          <input id="camUrl" placeholder="rtsp://user:pass@192.168.1.100:554/ch01/0" />
-        </div>
-        <div class="form-group">
-          <label>Substream URL <span style="font-size:11px;color:var(--text-dim);">(optional — used for thumbnail-size grid panes; doubles connection slots on the camera)</span></label>
-          <input id="camSubUrl" placeholder="rtsp://user:pass@192.168.1.100:554/ch01/1" />
+        <div class="form-group" id="camSourceOrder">
+          <label>Stream addresses, in the order they are tried</label>
+          <div class="mc-hint" id="camSourceOrderHint">Each stream plays from the first address below that works: the relay, then the recorder (DVR), then the camera itself; leave a line empty to skip that step.</div>
+          <fieldset class="src-order" data-variant="main">
+            <legend>Main stream <span class="src-order-note">(fullscreen / large panes)</span> <span class="src-now" id="camNowMain"></span></legend>
+            <label class="src-step"><span class="src-step-name">1. Relay</span>
+              <input id="camRelayUrl" placeholder="optional, e.g. rtsp://relay-address:8555/name" /></label>
+            <label class="src-step"><span class="src-step-name">2. Recorder (DVR)</span>
+              <input id="camDvrUrl" placeholder="optional, e.g. rtsp://dvr-address:554/cam/realmonitor?channel=1&amp;subtype=0 (with its login)" /></label>
+            <label class="src-step"><span class="src-step-name">3. Camera</span>
+              <input id="camUrl" placeholder="e.g. rtsp://camera-address:554/ch01/0 (with its login)" /></label>
+          </fieldset>
+          <fieldset class="src-order" data-variant="sub">
+            <legend>Substream <span class="src-order-note">(optional — thumbnail-size grid panes; doubles connection slots on the camera)</span> <span class="src-now" id="camNowSub"></span></legend>
+            <label class="src-step"><span class="src-step-name">1. Relay</span>
+              <input id="camSubRelayUrl" placeholder="optional, e.g. rtsp://relay-address:8555/name_sub" /></label>
+            <label class="src-step"><span class="src-step-name">2. Recorder (DVR)</span>
+              <input id="camSubDvrUrl" placeholder="optional, e.g. …channel=1&amp;subtype=1" /></label>
+            <label class="src-step"><span class="src-step-name">3. Camera</span>
+              <input id="camSubUrl" placeholder="optional, e.g. rtsp://camera-address:554/ch01/1" /></label>
+          </fieldset>
+          <div class="mc-hint">If the relay stops, it is tried once more after 2 seconds (a relay restart is that quick), then the next step plays; a step that failed is tried again by itself (the relay after 1 minute, the recorder after 5) and the stream moves back up without a gap once it plays.</div>
         </div>
         <div class="form-group">
           <label>Transport</label>
@@ -955,18 +980,6 @@
           <label style="font-size:13px;display:flex;align-items:center;gap:5px;cursor:pointer;margin-top:8px;"><input type="checkbox" id="camKeepMc" style="width:auto;margin:0;flex:none;" /> Stay on multicast when packets are lost</label>
           <div class="mc-hint">For cameras that struggle with extra unicast streams. Lost packets show as an occasional smeared frame instead of a switch to TCP. A stream that gets no picture at all over multicast still falls back.</div>
           <div class="mc-hint">Multicast only reaches LookyLooky when its container is on the cameras' network (Linux, <code>network_mode: host</code>). On Docker Desktop it can't arrive, and the stream falls back to TCP after about 8 seconds.</div>
-        </div>
-        <div class="form-group">
-          <label>Relay addresses <span style="font-size:11px;color:var(--text-dim);">(optional — the same streams re-served by a relay such as go2rtc. Tried before the DVR and the camera.)</span></label>
-          <input id="camRelayUrl" placeholder="Main stream from the relay, e.g. rtsp://relay-address:8555/name" style="margin-bottom:6px;" />
-          <input id="camSubRelayUrl" placeholder="Substream from the relay, e.g. rtsp://relay-address:8555/name_sub" />
-          <div class="mc-hint">With a relay address the stream plays from the relay, which pulls the camera once for everyone. If the relay stops, it is tried once more after 2 seconds (a relay restart is that quick); after that the stream plays from the DVR address below, or the camera's own URL, and goes back to the relay once it plays again (tried after 1 minute, then less often while it keeps failing).</div>
-        </div>
-        <div class="form-group">
-          <label>DVR addresses <span style="font-size:11px;color:var(--text-dim);">(optional — the same streams as this camera's recorder relays them. Empty = always the camera.)</span></label>
-          <input id="camDvrUrl" placeholder="Main stream from the DVR, e.g. rtsp://user:pass@dvr-address:554/cam/realmonitor?channel=1&amp;subtype=0" style="margin-bottom:6px;" />
-          <input id="camSubDvrUrl" placeholder="Substream from the DVR, e.g. …channel=1&amp;subtype=1" />
-          <div class="mc-hint">With a DVR address the stream plays from the recorder, which already has the camera's video, so LookyLooky adds no load to the camera. If the recorder stops, the stream switches to the camera's own URL above within seconds, and goes back to the recorder once it plays again (tried every 5 minutes).</div>
         </div>
         <div class="form-group">
           <label>Video <span style="font-size:11px;color:var(--text-dim);">(convert only for cameras browsers cannot decode — MJPEG/MPEG-4 cameras, or HEVC for browsers without it)</span></label>
@@ -1205,6 +1218,15 @@
               <option value="96k">96 kbps (high)</option>
             </select>
           </div>
+        </div>
+        <label style="font-size:13px;display:flex;align-items:center;gap:5px;cursor:pointer;margin:4px 0 4px;"><input type="checkbox" id="setWcLowDelayCanvas" /> Low-delay video drawing</label>
+        <div id="setWcLowDelayCanvasHelp" style="font-size:11px;color:var(--text-dim);margin:0 0 14px;line-height:1.45;">
+          About one screen frame less video delay (roughly 16 ms on a 60 Hz screen).
+          The picture may tear (the top of one frame over the bottom of the last)
+          on moving or panning cameras. No effect on sound. Off by default.
+          Each screen picks the change up when its page is reloaded.
+          To compare two windows, add <code>?desync=1</code> or <code>?desync=0</code>
+          to a page's address: that overrides this setting for that page only.
         </div>
         <div style="display:flex;gap:12px;margin-bottom:14px;">
           <div class="form-group" style="flex:1;margin:0;">
@@ -2643,6 +2665,23 @@
 
     // ─── Modal ──────────────────────────────────────
 
+    /**
+     * Next to each stream's addresses in the camera dialog: which step it plays
+     * from right now (the camera list's `delivery`), marked when a higher step
+     * that has an address is not playing (hover for why).
+     */
+    function showSourceInUse(cam) {
+      for (const [label, id] of [['main', 'camNowMain'], ['sub', 'camNowSub']]) {
+        const el = document.getElementById(id);
+        const v = (cam?.variants || []).find((x) => x.label === label);
+        const step = !v?.delivery ? '' : v.delivery === 'relay' ? 'the relay' : v.delivery === 'dvr' ? 'the recorder (DVR)' : 'the camera';
+        const below = !!step && ((v.relayWanted && v.delivery !== 'relay') || (v.dvrWanted && !['relay', 'dvr'].includes(v.delivery)));
+        el.textContent = step ? `· playing from ${step} now` : '';
+        el.classList.toggle('warn', below);
+        el.title = below ? (v.relayError || v.dvrError || 'A higher step is not playing; it is tried again by itself') : '';
+      }
+    }
+
     async function showAddModal(editId) {
       const modal = document.getElementById('addModal');
       const title = document.getElementById('modalTitle');
@@ -2667,6 +2706,7 @@
       document.getElementById('camKeepMc').checked = false;
       document.getElementById('camMulticastHint').style.display = 'none';
       _editSources = [];
+      showSourceInUse(editId ? cameras.find(c => c.id === editId) : null);
       syncMulticastRow();
 
       document.getElementById('discoverResults').innerHTML = '';
@@ -2806,7 +2846,7 @@
       };
 
       if (!cam.id || !cam.name || sources.length === 0) {
-        alert('Please fill in Camera ID, Name, and at least the Main Stream URL');
+        alert('Please fill in Camera ID, Name, and at least the camera address of the main stream');
         return;
       }
 
@@ -3616,6 +3656,7 @@
 
         // WebCodecs (primary transport)
         document.getElementById('setWcBufferMs').value       = s.webcodecs?.bufferMs ?? 150;
+        document.getElementById('setWcLowDelayCanvas').checked = s.webcodecs?.lowDelayCanvas === true;
         // Coerce any legacy free-text value to the nearest dropdown option; if
         // it's not one of the preset strings, fall back to the default.
         {
@@ -3804,6 +3845,7 @@
         webcodecs: {
           ...(base.webcodecs || {}),
           bufferMs:      parseInt(document.getElementById('setWcBufferMs').value)     || 150,
+          lowDelayCanvas: document.getElementById('setWcLowDelayCanvas').checked,
           audioBitrate:  document.getElementById('setWcAudioBitrate').value            || '64k',
           audioChannels: parseInt(document.getElementById('setWcAudioChannels').value) || 1,
           maxFullMotionPanes: Math.max(1, parseInt(document.getElementById('setWcMaxFullMotion').value) || 10),
@@ -3827,6 +3869,9 @@
         });
         hideSettingsModal();
         cameraGrid?.setQualityPolicy(settings.webcodecs.qualityPolicy, settings.webcodecs.mainMinWidth);
+        // Panes built from now on (the next layout switch) use the new canvas
+        // mode; the ones on screen keep theirs until the page reloads.
+        if (cameraGrid) cameraGrid.lowDelayCanvas = settings.webcodecs.lowDelayCanvas === true;
         alert(result.message || 'Settings saved.');
       } catch (err) {
         alert('Failed to save settings: ' + err.message);
@@ -4146,8 +4191,10 @@
       let initialBudget   = 10;
       let qualityPolicy   = 'sub';
       let mainMinWidth    = 1280;
+      let lowDelayCanvas  = false;
       try {
         const info = await fetchJSON('/api/info');
+        lowDelayCanvas = info?.webcodecs?.lowDelayCanvas === true;
         if (typeof info?.webcodecs?.bufferMs === 'number') initialBufferMs = info.webcodecs.bufferMs;
         if (typeof info?.webcodecs?.maxFullMotionPanes === 'number') initialBudget = info.webcodecs.maxFullMotionPanes;
         if (info?.webcodecs?.qualityPolicy) qualityPolicy = info.webcodecs.qualityPolicy;
@@ -4165,6 +4212,7 @@
         container:          document.getElementById('cameraGrid'),
         wsUrl:              streamSocketUrl(),
         bufferMs:           initialBufferMs,
+        lowDelayCanvas,
         maxFullMotionPanes: initialBudget,
         layoutDefs,
         fullMotion:         fullMotionAvailable,
