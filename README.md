@@ -215,6 +215,25 @@ already has a trusted certificate. On the machine running Docker,
   notes. `?decoder=mse` or `?decoder=webcodecs` in a page URL forces one.
   When a pane stays black, its notes also show the decoder's last error, and
   say so when the browser's `<video>` can't play the codec either.
+- **When neither can decode: the H.264 copy.** Some PCs can't decode H.265
+  at all: WebCodecs fails every frame, and `<video>` either can't play H.265
+  or fails too. Such a pane asks the server for an **H.264 copy** of the same
+  camera and variant and plays that, within a few seconds and without a
+  reload. (A decoder that only stays silent, without errors, moves that
+  pane for that page; only errors are remembered.) The server makes the copy only while such a viewer watches it,
+  shares it between all of them, and feeds it from the stream it already has
+  (no second connection to the camera or DVR). It is tuned for delay (x264
+  `ultrafast` / `zerolatency`, no B-frames, a keyframe every second, the
+  source's frame rate, the bitrate capped near the source's, width at most
+  `compat.maxWidth`); it adds about one frame of delay (about 70 ms at
+  15 fps). Viewers that can decode the original never get it. The browser
+  remembers it per codec for a day; `?decoder=h264` forces it, while
+  `?decoder=webcodecs` / `?decoder=mse` never use it. At most
+  `compat.maxCopies` copies run at once (default 8); past that, the pane
+  says *This PC can't play H.265 video, and the server is already converting
+  as many cameras as it can* and asks again every 20 s. `/stats` lists each
+  copy as its own stream row (*H.264 copy*, with its CPU and the delay it
+  adds), and the viewer's notes say *H.264 copy*.
 - **iPhone:** it has no element fullscreen, so fullscreen is emulated.
 
 ## Configuration
@@ -247,6 +266,14 @@ Pipeline settings (Settings → Streaming):
 - **Recycle after:** a daily preventive restart, done by starting the new
   FFmpeg before stopping the old one.
 
+H.264 copy settings (only in `settings.json` or `PUT /api/settings`, e.g.
+`{"compat": {"maxCopies": 4}}`):
+- `compat.maxCopies` (8, 0 to 64): H.264 copies running at once. Each takes
+  a share of a CPU core; see the *H.264 copy* rows on `/stats`.
+- `compat.maxWidth` (1280, 160 to 3840, even): copies are scaled down to
+  this width; smaller sources are not scaled up.
+Other values fall back to the default.
+
 **RTSP over UDP:** Docker's bridged network blocks UDP camera traffic coming
 back in. A UDP stream that shows no picture within about 8 s switches itself
 to TCP. To really use UDP, run with `network_mode: host` on Linux.
@@ -255,7 +282,7 @@ to TCP. To really use UDP, run with `network_mode: host` on Linux.
 
 A camera that is also recorded by a DVR/NVR is already being pulled by that
 recorder, and most recorders relay each channel over RTSP. Give a camera's
-stream a **DVR address** (camera dialog → *DVR addresses*) and LookyLooky
+stream a **DVR address** (camera dialog → *Stream addresses*, step 2 of each stream) and LookyLooky
 plays it from the recorder instead of opening its own connection to the
 camera. That takes load off cameras that struggle with several viewers.
 
@@ -288,6 +315,43 @@ camera. That takes load off cameras that struggle with several viewers.
   Use it to read off a channel's addresses for the DVR fields.
 
 Recordings and ONVIF keyframe requests still go to the camera itself.
+
+### Relay first (relay → DVR → camera)
+
+A relay such as go2rtc pulls each camera once and re-serves it to everyone
+who asks (a go2rtc relay does this at `rtsp://<relay>:8555/<name>`). Give a
+stream a **relay address** (camera dialog → *Stream addresses*, step 1 of each stream) and LookyLooky
+plays it from the relay first, then from the DVR address, then from the
+camera's own URL.
+
+- **Cost:** measured on 2026-11-27 against the same cameras pulled directly:
+  no audible delay (sound within 1 ms), the same frames and frame rate, and
+  the same FFmpeg CPU. Reading the relay opens no connection to the camera.
+- **A relay restart** is over in about a second, so the relay's first failure
+  is tried again after 2 s instead of moving every stream in the building to
+  the recorders and cameras at once. Measured: a restart cost 5.5 s of
+  picture before this change, 2.2 s with the quick retry (test relay, 2026-12-06).
+- **A relay that stays down** costs one gap: the 2 s retry plus however long
+  that retry takes to fail (instant when the port is refused, up to a few
+  seconds when the relay host does not answer), then the next step starts.
+  Measured with a test relay whose container was stopped: 7.2 s.
+- **If the relay fails again** within a minute (or right away when it
+  rejected the login): the stream plays from the DVR address, or the camera
+  if there is none or the DVR is resting too. Viewers see a short gap, not an
+  error. A relay that is up but whose own feed has stopped is left after
+  about 10 s, like a frozen recorder.
+- **Going back:** after 1 minute (`ffmpeg.relayRetryMs`) the relay is tried
+  again in the background and takes over without a gap once it shows a
+  picture; a relay that keeps failing waits longer each time (2, 4, 8
+  minutes, at most 10). While the relay rests, a stream on the camera still
+  climbs back to the DVR when the DVR's own rest is over.
+- **Saving:** a relay address that does not play fails the stream test, even
+  when the DVR or camera plays; *Save anyway* keeps it.
+- **Where it shows:** the Statistics page lists each stream as *relay*, or
+  *DVR, not relay* / *camera, not relay* (hover for the reason);
+  `/api/stats` has `relay`, `relayWanted`, `relayError`, `relayFallbacks`
+  and `relayGraces` (the quick retries) per stream.
+- **API / cameras.xml:** `relayUrl` per source; `relay-url="rtsp://…"` in the XML.
 
 ### Multicast
 
@@ -584,7 +648,7 @@ certificate yet; plain `http://<host>:8080` works too.)
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/info`, `/api/stats`, `/api/health` | Server identity, buffer, decode budget and quality policy; live stats (`?viewers=1` adds every viewer, admin; `?history=1` the last 30 min) |
+| GET | `/api/info`, `/api/stats`, `/api/health` | Server identity, buffer, low-delay canvas setting, decode budget and quality policy; live stats (`?viewers=1` adds every viewer, admin; `?history=1` the last 30 min) |
 | GET | `/api/loss-history` | Packet loss per stream and minute, last 24 h: `rows: [{ t, s: { "<camera>/<stream>": [gaps, held frames, frames sent, freezes] } }]` |
 | GET / POST | `/api/cameras` | List (no credentials, with each watched camera's `problem`, see above); add. Each stream is tested first, and a failure returns 422 `STREAM_TEST_FAILED` with the reasons; send `force:true` to save anyway |
 | GET / PUT / DELETE | `/api/cameras/:id` | Full definition (admin) / edit / remove |
@@ -608,6 +672,7 @@ certificate yet; plain `http://<host>:8080` works too.)
 server/            Node server (only dependency: ws)
   index.js         HTTP + HTTPS (HTTPS port also redirects plain HTTP), static files, boot
   stream-session.js  one FFmpeg per camera stream, viewers, GOP cache, backpressure, recycle
+  compat-copy.js   the H.264 copy for browsers that can't decode a stream's codec
   fmp4.js          fragmented-MP4 parser; completes H.265 configs from in-band parameter sets
   metrics.js       host, process and FFmpeg load for /api/stats
   loss-log.js      packet loss per stream and minute, 24 h, for /api/loss-history
@@ -622,7 +687,8 @@ server/            Node server (only dependency: ws)
   legacy-proxy.js  camera-proxy compatible endpoints
 public/            pages, the Claudifer viewer (js/camera), the wall widget, noodleman, styles
 config/            first-boot seed (real files are git-ignored; *.example.xml are templates)
-test/              e2e.js (browser smoke test), features.js (audio / zoom / quality), hevc.js, onvif.js, control.js
+test/              e2e.js (browser smoke test), features.js (audio / zoom / quality / H.264 copy), hevc.js, onvif.js,
+                   network.js, compat.js (the H.264 copy, no instance needed), control.js (control API, no instance needed)
 tools/             loadtest.js (many viewers), browserload.js (headless Chromium boards)
 docs/WINDOWS.md    Docker Desktop on Windows 11, step by step
 ```

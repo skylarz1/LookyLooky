@@ -6,7 +6,11 @@
  * One socket carries one subscription — a pane opens its own.  Client → server
  * messages are JSON:
  *
- *   { action: 'subscribe', cameraId, quality?, audio?: 'opus'|'pcm'|'none', audioEnabled?: bool }
+ *   { action: 'subscribe', cameraId, quality?, audio?: 'opus'|'pcm'|'none', audioEnabled?: bool, compat?: bool }
+ *        compat: this browser cannot decode the stream's codec; send the
+ *        H.264 copy (compat-copy.js).  Ignored for H.264 streams.  When
+ *        settings.compat.maxCopies are running the answer is
+ *        { type: 'compat-full', cameraId, quality, codec } and nothing is sent.
  *   { action: 'unsubscribe' }
  *   { action: 'audio', enabled: bool }       start/stop sending audio to this pane
  *   { action: 'subscribeThumb', cameraId }   JPEG thumbnail tier
@@ -89,6 +93,8 @@ function cleanReport(msg) {
   for (const k of ['fps', 'dropped', 'decodeQueue', 'videoQueue', 'reanchors', 'inputShed', 'pausedDrops', 'rebuilds', 'rttMs', 'decoderOutputs']) out[k] = num(msg[k]);
   out.software = msg.software === true;
   out.mse = msg.mse === true;
+  out.compat = msg.compat === true;
+  out.path = ['webcodecs', 'mse', 'h264-copy'].includes(msg.path) ? msg.path : null;
   out.codec = text(msg.codec, 40);
   out.mseCodec = text(msg.mseCodec, 40);
   out.decoderError = text(msg.decoderError, 120);
@@ -191,7 +197,7 @@ class Viewer {
     return {
       id: this.id, addr: this.forwardedFor || this.addr, userAgent: this.userAgent,
       connectedAt: this.connectedAt, cameraId: s?.cameraId || (this.thumb ? this.thumb.cameraId : null),
-      variant: s ? s.label : (this.thumb ? 'thumb' : null),
+      variant: s ? s.label : (this.thumb ? 'thumb' : null), compat: !!s?.compat,
       bytesOut: this.bytesOut, queueKB: Math.round(buffered / 1024),
       queueMs: bps > 0 ? Math.round((buffered / bps) * 1000) : 0,
       skipping: this.skipping, skips: this.skips,
@@ -226,10 +232,15 @@ class Viewer {
         if (!cam.enabled) { this.send(P.streamError('The camera is stopped')); return; }
         this.audioMode = ['opus', 'pcm', 'none'].includes(msg.audio) ? msg.audio : 'opus';
         this.audioOn = msg.audioEnabled !== false;
-        const session = mgr.session(cam.id, msg.quality);
+        let session = mgr.session(cam.id, msg.quality);
         if (!session) { this.send(P.streamError('The camera has no stream configured')); return; }
+        if (msg.compat === true) {
+          const c = mgr.compatSession(cam.id, session.label);
+          if (c.full) { this.json({ type: 'compat-full', cameraId: cam.id, quality: session.label, codec: c.codec }); return; }
+          if (c.session) session = c.session;
+        }
         this.session = session;
-        this.json({ type: 'subscribed', cameraId: cam.id, quality: session.label });
+        this.json({ type: 'subscribed', cameraId: cam.id, quality: session.label, compat: !!session.compat });
         session.addClient(this);
         break;
       }

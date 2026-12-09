@@ -43,6 +43,7 @@ class LossLog {
     const s = {};
     const seen = new Set();
     for (const sess of this.manager.sessions.values()) {
+      if (sess.compat) continue;   // an H.264 copy loses nothing of its own (same key as its source)
       const key = `${sess.cameraId}/${sess.label}`;
       seen.add(key);
       const cur = FIELDS.map((f) => sess.stats[f] || 0);

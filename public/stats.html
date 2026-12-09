@@ -172,7 +172,9 @@
       document.getElementById('streams').innerHTML = head + rows.map((x) => `<tr>
         <td title="${esc(x.cameraId)}">${esc(names[x.cameraId] || x.cameraId)}</td><td class="l">${esc(x.variant)}</td>
         <td class="l ${x.state === 'live' ? 'ok' : x.state === 'failed' ? 'bad' : 'warn'}" title="${esc(x.lastError || '')}">${esc(x.state)}</td>
-        <td class="l">${x.dvr ? 'DVR' : x.state === 'live' && x.dvrWanted
+        <td class="l">${x.compat ? `<span class="warn" title="Re-encoded from the ${esc(x.sourceCodec || '')} stream for browsers that cannot decode it; the time it adds is measured per frame">H.264 copy</span>${x.addedDelayMs != null ? ` +${n(x.addedDelayMs)} ms` : ''}` : x.relay ? 'relay' : x.state === 'live' && x.relayWanted
+          ? `<span class="warn" title="${esc(x.relayError || 'The relay is not playing')} — playing ${x.dvr ? 'the DVR' : 'the camera directly'}; the relay is tried again by itself">${x.dvr ? 'DVR' : 'camera'}, not relay</span>`
+          : x.dvr ? 'DVR' : x.state === 'live' && x.dvrWanted
           ? `<span class="warn" title="${esc(x.dvrError || 'The DVR is not playing')} — playing the camera directly; the DVR is tried again by itself">camera, not DVR</span>`
           : x.multicast ? 'multicast' : x.state !== 'live' ? '' : x.multicastWanted
           ? `<span class="warn">unicast</span> <button class="btn retry" data-cam="${esc(x.cameraId)}" data-variant="${esc(x.variant)}" title="Try multicast again">Retry</button>`
@@ -190,7 +192,7 @@
       const head = '<tr><th class="l">Address</th><th class="l">Browser</th><th class="l">Camera</th><th class="l">Stream</th><th>Since</th><th>Queue</th><th>Skips</th><th>fps</th><th>Dropped</th><th>Decode q</th><th>Arrival ms</th><th>Screen ms</th><th>RTT ms</th><th class="l">Notes</th></tr>';
       document.getElementById('viewers').innerHTML = head + (rows.length ? rows.map((v) => {
         const r = v.report || {};
-        const notes = [r.mse ? '<video> fallback' : '', r.software ? 'software decode' : '', r.visible === false ? 'hidden' : '', r.inputShed ? `shed ${r.inputShed}` : '', r.rebuilds ? `decoder rebuilt ${r.rebuilds}×` : '', r.rebuilds && r.decoderError && !r.fps ? `${r.decoderError}${r.mseCodec ? '' : ' (no <video> fallback for ' + r.codec + ')'}` : ''].filter(Boolean).join(', ');
+        const notes = [v.compat || r.compat ? 'H.264 copy' : '', r.mse ? '<video> fallback' : '', r.software ? 'software decode' : '', r.visible === false ? 'hidden' : '', r.inputShed ? `shed ${r.inputShed}` : '', r.rebuilds ? `decoder rebuilt ${r.rebuilds}×` : '', r.rebuilds && r.decoderError && !r.fps ? `${r.decoderError}${r.mseCodec ? '' : ' (no <video> fallback for ' + r.codec + ')'}` : ''].filter(Boolean).join(', ');
         return `<tr><td>${esc(v.addr)}</td><td class="l" title="${esc(v.userAgent)}">${esc(browser(v.userAgent))}</td>
           <td class="l">${esc(names[v.cameraId] || v.cameraId)}</td><td class="l">${esc(v.variant)}</td><td>${time(v.connectedAt)}</td>
           <td class="${cls(v.queueMs, 250, 1000)}">${v.queueKB} KB · ${v.queueMs} ms</td><td class="${v.skips ? 'warn' : ''}">${v.skips}</td>
