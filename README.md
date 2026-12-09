@@ -48,8 +48,8 @@ browsers can be checked before any real camera is added.
 |---|---|
 | `/` | Landing page, with View and Wall links for every layout |
 | `/cameras.html[?layout=…&audio=…]` (`/dashboard`) | Dashboard: cameras, layouts, drag and drop, audio focus, fullscreen and keypad focus, recordings, network scan, ONVIF discovery, settings, recycle, import and export. The address bar follows the layout and the camera heard, so a copied link opens the same view |
-| `/camera-view.html?layout=<id or name>[&quality=high\|low][&audio=…]` | Read-only board for wall displays and kiosks. Silent unless `audio` is given |
-| `/wall.html?layout=<id or name>[&camera=<id>][&quality=high\|low][&audio=…]` | The camera wall: one 16:9 main pane over up to six previews, three to a row, or up to twelve, four to a row (two or three across on an upright phone). Tap a preview to put it up; audio follows the main pane |
+| `/camera-view.html?layout=<id or name>[&quality=high\|low][&audio=…][&screen=<name>]` | Read-only board for wall displays and kiosks. Silent unless `audio` is given. Follows [control commands](#control-api); `screen` names it |
+| `/wall.html?layout=<id or name>[&camera=<id>][&quality=high\|low][&audio=…][&screen=<name>]` | The camera wall: one 16:9 main pane over up to six previews, three to a row, or up to twelve, four to a row (two or three across on an upright phone). Tap a preview to put it up; audio follows the main pane. Follows [control commands](#control-api); `screen` names it |
 | `/stats` | Statistics: server load, every stream and every viewer's delay (admin; see "Statistics and load testing") |
 | `/setup.html` | Browser capability check and certificate install steps |
 | `/camera-1.html?camera=<id>` | A single camera's raw stream drawn to a canvas (test page) |
@@ -579,7 +579,32 @@ version of the wall's `select-camera` / `wall-layout` messages above.
 
 Pages register over the media socket (`/cameras/stream`) with JSON
 `control-*` messages; the full set is documented at the top of
-`server/ws-server.js`.
+`server/ws-server.js`. Every open `wall.html` and `camera-view.html` does this
+(`public/js/camera/control-client.js`), named or not, and again after a
+dropped connection. The dashboard does not.
+
+**Naming a GM screen:** add `&screen=<name>` to the page's address, for
+example `wall.html?layout=Temple&screen=temple-gm`. A host page that embeds
+the wall in an iframe puts it in the iframe's `src`; a page that imports the
+widget passes `new CameraWall({ …, screen: 'temple-gm' })`. Use one name per
+GM screen; a TV showing the same room can get its own
+(`camera-view.html?layout=Temple&screen=temple-tv`).
+
+What the pages do with a command:
+- **Wall:** the camera goes into the main pane, as a tap would put it there.
+  A wall still loading (or catching up to a new layout) seats it once it is
+  up and answers `pending`. A camera that is not among the wall's previews is
+  reported ("camera not on this wall") and the pane stays.
+- **View board:** on a featured layout the camera swaps into the large
+  panel, display-only, as a click does on the dashboard; sound follows it if
+  the board plays sound (`&audio=`). A plain grid ("plain grid has no main
+  pane") and a camera that has no pane on the board ("camera not in this
+  layout") are reported and nothing moves.
+- **GM tap:** still works, is reported to `/api/control/screens` as
+  `manual: true`, and the next command wins over it. When a dropped
+  connection replays the command the GM tapped away from, the tap stands.
+- **Layout switch:** a wall opened with `?layout=` and a view board switch;
+  a wall that follows a story's layout answers "layout follows the story".
 
 **Auth:** `Authorization: Bearer <LOOKY_CONTROL_TOKEN>`, or the admin user and
 password (Basic). Anything else is 401. With neither `LOOKY_CONTROL_TOKEN` nor
@@ -688,7 +713,8 @@ server/            Node server (only dependency: ws)
 public/            pages, the Claudifer viewer (js/camera), the wall widget, noodleman, styles
 config/            first-boot seed (real files are git-ignored; *.example.xml are templates)
 test/              e2e.js (browser smoke test), features.js (audio / zoom / quality / H.264 copy), hevc.js, onvif.js,
-                   network.js, compat.js (the H.264 copy, no instance needed), control.js (control API, no instance needed)
+                   network.js, compat.js (the H.264 copy, no instance needed), control.js (control API, no instance needed),
+                   control-pages.js (the wall and view board following control commands)
 tools/             loadtest.js (many viewers), browserload.js (headless Chromium boards)
 docs/WINDOWS.md    Docker Desktop on Windows 11, step by step
 ```
@@ -708,7 +734,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev-setup.ps1 -ConfigFrom "<fol
 ```bash
 npm ci && npx playwright install chromium
 npm run dev:up        # throwaway instance on 18080/18443 (docker-compose.dev.yml)
-npm test              # test/e2e.js + test/features.js against it
+npm test              # test/e2e.js + test/features.js + test/control-pages.js against it
 npm run dev:down
 ```
 
@@ -727,5 +753,9 @@ The tests use Playwright Chromium.
 - **`features.js`:** several cameras' audio at once (Opus and PCM), wheel and
   pinch zoom, zoom reset, every quality level, and per-pane speakers. It
   checks by tone analysis exactly which cameras are heard.
+- **`control-pages.js`:** a named wall and an unnamed view board following
+  room-wide and named camera commands, a plain grid and a camera outside the
+  board reported rather than moved, GM taps, `hold`, reloads, layout
+  switches.
 
 Notes for working on the code with Claude Code are in [CLAUDE.md](CLAUDE.md).
