@@ -2,6 +2,7 @@
 // imports it or a page in another stack imports it from LookyLooky's origin.
 import { Widget, SetHtml } from "./widgets.js";
 import { CameraGrid, webCodecsAvailable } from "../camera/viewer.js";
+import { ControlClient } from "../camera/control-client.js";
 
 /**
  * Camera Wall (LookyLooky)
@@ -25,6 +26,11 @@ import { CameraGrid, webCodecsAvailable } from "../camera/viewer.js";
  *     'select-camera' { cameraId } puts a camera up.  'current-objective'
  *     still works.
  *
+ * In both modes the wall also registers on LookyLooky's control channel
+ * (control-client.js; the messages are in server/ws-server.js) and follows
+ * C4's commands: a camera into the main pane, and in fixed mode another
+ * layout.  See "Control" below.
+ *
  * Options:
  *   id        element id to render into (or `element`)
  *   layout    fixed layout id or name                              (fixed mode)
@@ -33,6 +39,10 @@ import { CameraGrid, webCodecsAvailable } from "../camera/viewer.js";
  *             "https://cams.example.lan:8443" — every /api call and the
  *             media socket go there.  Default: this page's own origin.
  *   poll      camera status poll, ms (default 5000; layouts at twice that)
+ *   screen    this screen's name for control commands (wall.html?screen=),
+ *             e.g. "temple-gm"; without one the wall still follows commands
+ *             sent to its layout
+ *   camera    the camera the main pane starts on (default: the first preview)
  *
  * The stylesheet is /styles/camera-wall.css; every rule there is scoped to
  * .claudifer-wall, so it can be linked into any host page.  The wall's element
@@ -60,6 +70,9 @@ export default class CameraWall extends Widget {
     static PANES_PER_ROW = 3;
     static WIDE_PANES_PER_ROW = 4;
     static PREVIEW_PANES = 12;
+
+    /** How long a control command answered "pending" waits for the wall to be up. */
+    static CONTROL_WAIT_MS = 15000;
 
     /** Previews per row: three for up to six, four past that. */
     static PerRow(previews) {
@@ -113,7 +126,8 @@ export default class CameraWall extends Widget {
         // Which of the six is in the main pane. Held as a camera id, not a
         // slot, so it survives the layout being edited on the camera service
         // under a running game.
-        this.selectedID = null;
+        this.defaultCameraID = options.camera != null && options.camera !== "" ? String(options.camera) : null;
+        this.selectedID = this.defaultCameraID;
 
         // The objective in play as this wall last heard of it, keyed by story,
         // and a camera it asked for before the wall could show it. See
@@ -121,6 +135,15 @@ export default class CameraWall extends Widget {
         this.objectiveKey = null;
         this.pendingCameraID = null;
         this.pendingStoryID = null;
+
+        // A camera a control command asked for while the wall was on its way
+        // ({ cameraID, id }), and a control-layout still loading (its id); see
+        // ControlShow / ControlLayout. Both were answered "pending".
+        this.controlPending = null;
+        this.controlLayoutID = null;
+        this.controlTimer = null;
+        this.lastMessage = null;
+        this.control = null;
 
         // Audio follows the main pane. Off to begin with, and remembered per
         // browser: a game master who unmuted a room yesterday wants it unmuted
@@ -189,6 +212,7 @@ export default class CameraWall extends Widget {
         noodleman.Broadcast({ topic: "current-objective-request", value: null, relay: true });
 
         this.Build();
+        this.StartControl(options.screen);
     }
 
     /* --- Configuration ---------------------------------------------------- */
@@ -240,6 +264,7 @@ export default class CameraWall extends Widget {
 
     Message(title, detail, actionUrl, actionText) {
         this.Teardown();
+        this.lastMessage = title;
 
         // Only an http(s) address becomes a link. The url is built from an operator-entered
         // setting, and this keeps a javascript: value from being made clickable here.
@@ -265,9 +290,14 @@ export default class CameraWall extends Widget {
     /* --- Build ------------------------------------------------------------- */
 
     async Build() {
+        // Every way the layout changes comes through here (story, settings,
+        // wall-layout, control-layout): tell the control channel first.
+        if (this.control != null) this.control.layoutChanged();
+
         // Story and settings updates arrive in bursts, and a rebuild is an
         // await chain -- without this two of them interleave and the second
-        // grid is built into a container the first is still filling.
+        // grid is built into a container the first is still filling. The
+        // end of this method picks up a layout that changed meanwhile.
         if (this.building) return;
 
         if (this.Parent == null) return;
@@ -314,6 +344,18 @@ export default class CameraWall extends Widget {
         } finally {
             this.building = false;
         }
+
+        // The layout changed while this one was building (a control-layout
+        // replayed right after the page loaded, a story update): build that.
+        if (this.LayoutID() !== layoutID) {
+            this.Build();
+            return;
+        }
+
+        // Up: seat what control asked for. Built but not up (the build ended
+        // on an error screen): what was answered "pending" did not happen.
+        if (this.Ready()) this.SettleControl();
+        else this.FailControl(this.lastMessage || "the wall could not show its layout");
     }
 
     async Start(layoutID) {
@@ -514,6 +556,8 @@ export default class CameraWall extends Widget {
         const previews = this.PreviewCameras(layout);
 
         // A camera the objective in play asked for before this wall was up.
+        // (A control command's camera is seated by SettleControl once the
+        // build is done.)
         if (this.pendingCameraID != null
             && String(this.pendingStoryID) === String(this.storyID)
             && previews.indexOf(this.pendingCameraID) !== -1)
@@ -756,7 +800,9 @@ export default class CameraWall extends Widget {
             const id = card.id.replace(/^card-/, "");
             if (id === card.id || id === this.selectedID) return;
 
-            this.Select(id);
+            // A GM tap: reported to the control channel as manual. The next
+            // command still wins over it.
+            this.Select(id, "tap");
         });
     }
 
@@ -780,13 +826,18 @@ export default class CameraWall extends Widget {
      * is the only full-motion stream, so _rerank() promotes the newcomer and
      * demotes the outgoing one. That is a setMode() on two panes -- a
      * transition the grid is built for -- not a rebuild.
+     *
+     * Returns whether the camera is in the main pane now: false, and nothing
+     * moves, for a camera the wall has no preview of. `how` is what the
+     * control channel is told moved it: "tap", "command" or "other".
      */
-    Select(cameraID) {
-        if (this.grid == null || cameraID === this.selectedID) return;
-        if (this.previews == null || this.previews.indexOf(cameraID) === -1) return;
+    Select(cameraID, how = "other") {
+        if (this.grid == null) return false;
+        if (cameraID === this.selectedID) return true;
+        if (this.previews == null || this.previews.indexOf(cameraID) === -1) return false;
 
         const grid = this.Parent == null ? null : this.Parent.querySelector(".grid");
-        if (grid == null) return;
+        if (grid == null) return false;
 
         // The panes on screen, by the camera each one is showing, plus the
         // VIEWING blank. Read from the DOM rather than from the grid's own map
@@ -802,7 +853,7 @@ export default class CameraWall extends Widget {
         });
 
         const chosen = panes[cameraID];
-        if (chosen == null) return;                 // camera has no pane to move
+        if (chosen == null) return false;           // camera has no pane to move
 
         this.selectedID   = cameraID;
         this.viewingSlot  = this.previews.indexOf(cameraID) + 1;
@@ -838,6 +889,9 @@ export default class CameraWall extends Widget {
         // before handing it over, so this is also what stops the previous
         // camera being heard.
         this.ApplyAudio();
+
+        if (this.control != null) this.control.mainChanged(how);
+        return true;
     }
 
     /**
@@ -868,6 +922,9 @@ export default class CameraWall extends Widget {
         const cameraID = (o != null && o.CameraID != null && o.CameraID !== "") ? String(o.CameraID) : null;
         if (cameraID == null) return;
 
+        // Newer than any control command still waiting for the wall.
+        this.controlPending = null;
+
         // Up and showing this story's layout: move the pane now. Select ignores
         // a camera the wall has no pane for -- one past the twelve previews, or one
         // the layout has since lost.
@@ -890,11 +947,139 @@ export default class CameraWall extends Widget {
 
     /** A camera FollowObjective could not put up yet, on a wall that now can. */
     ApplyPendingCamera() {
+        this.SettleControl();
+
         const id = this.pendingCameraID;
         if (id == null || String(this.pendingStoryID) !== String(this.storyID)) return;
 
         this.pendingCameraID = null;
         this.Select(id);
+    }
+
+    /* --- Control ------------------------------------------------------------
+
+       C4 switches the main pane over LookyLooky's control channel
+       (control-client.js; the messages are in the server/ws-server.js
+       header). The wall registers with its screen name, or none, and its
+       layout. A command goes through Select(), the path a tap and
+       FollowObjective take; a camera the wall has no preview of is reported,
+       not forced in.
+       ----------------------------------------------------------------------- */
+
+    StartControl(screen) {
+        if (typeof WebSocket === "undefined") return;
+
+        this.control = new ControlClient({
+            wsUrl: this.SocketUrl(),
+            screen: screen,
+            page: "wall",
+            adapter: {
+                layout: () => this.LayoutID() || null,
+                mainCameraId: () => (this.Ready() ? this.selectedID : null),
+                defaultCameraId: () => this.DefaultCamera(),
+                show: (cameraID, o) => this.ControlShow(cameraID, o),
+                switchLayout: (layout, o) => this.ControlLayout(layout, o),
+            },
+        }).start();
+    }
+
+    /** Up and showing the layout it should: a camera can move now. */
+    Ready() {
+        return this.grid != null && !this.building && this.layoutID === this.LayoutID();
+    }
+
+    /** The camera this wall shows with no command: the `camera` option, else the first preview. */
+    DefaultCamera() {
+        const previews = this.previews || [];
+        if (this.defaultCameraID != null && previews.indexOf(this.defaultCameraID) !== -1) return this.defaultCameraID;
+        return previews.length > 0 ? previews[0] : null;
+    }
+
+    /**
+     * The wall is up on the layout it should show: seat a control command's
+     * camera that waited for it (answered "pending"; say so if the wall turns
+     * out not to have it), and report the main pane. A Select() of panes
+     * already on screen, so nothing reconnects.
+     */
+    SettleControl() {
+        const asked = this.controlPending;
+        this.controlPending = null;
+        this.controlLayoutID = null;
+        this.StopControlTimer();
+
+        let how = "other";
+        if (asked != null) {
+            if (this.Select(asked.cameraID, "command")) how = "command";
+            else if (this.control != null) this.control.result(asked.id, { applied: false, reason: "camera not on this wall" });
+        }
+
+        if (this.control != null) this.control.mainChanged(how);
+    }
+
+    /**
+     * What was answered "pending" did not happen: say so (applied: false)
+     * and drop it. A build that ended on an error screen, or a wall that is
+     * still not up after CONTROL_WAIT_MS (no story yet, cameras switched off).
+     */
+    FailControl(reason) {
+        const asked = this.controlPending;
+        const layoutID = this.controlLayoutID;
+        this.controlPending = null;
+        this.controlLayoutID = null;
+        this.StopControlTimer();
+
+        if (this.control == null) return;
+        if (asked != null) this.control.result(asked.id, { applied: false, reason: reason });
+        if (layoutID != null) this.control.result(layoutID, { applied: false, reason: reason });
+    }
+
+    StartControlTimer() {
+        this.StopControlTimer();
+        this.controlTimer = setTimeout(() => {
+            this.controlTimer = null;
+            if (!this.Ready()) this.FailControl("the wall did not finish loading");
+        }, CameraWall.CONTROL_WAIT_MS);
+    }
+
+    StopControlTimer() {
+        if (this.controlTimer != null) clearTimeout(this.controlTimer);
+        this.controlTimer = null;
+    }
+
+    ControlShow(cameraID, o = {}) {
+        // Mid-build, or still catching up to a new layout: held, and seated
+        // once the wall is up (SettleControl), as FollowObjective's camera is.
+        if (!this.Ready()) {
+            this.controlPending = { cameraID: cameraID, id: o.revert ? null : o.id };
+            this.pendingCameraID = null;
+            this.StartControlTimer();
+            return { applied: true, pending: true };
+        }
+
+        this.controlPending = null;
+        if (!this.Select(cameraID, "command")) return { applied: false, reason: "camera not on this wall" };
+
+        // Also when it was already up: a GM may have tapped it there, and the
+        // command clears that "manual".
+        if (this.control != null) this.control.mainChanged("command");
+        return { applied: true };
+    }
+
+    ControlLayout(layout, o = {}) {
+        // Story mode: the story decides the layout.
+        if (this.fixedLayout == null) return { applied: false, reason: "layout follows the story" };
+
+        if (this.Ready() && this._layout != null && String(this._layout.id) === layout) return { applied: true };
+
+        // A newer layout replaces one still loading: that one did not happen.
+        if (this.controlLayoutID != null && this.control != null)
+            this.control.result(this.controlLayoutID, { applied: false, reason: "replaced by a newer layout command" });
+
+        this.fixedLayout = layout;
+        this.controlLayoutID = o.id != null ? o.id : null;
+        this.StartControlTimer();
+        this.Build();
+        return { applied: true, pending: true };
     }
 
     /**
@@ -946,6 +1131,9 @@ export default class CameraWall extends Widget {
                     // setLayout rebuilds the panes, and the focal stream goes
                     // with them.
                     this.ApplyAudio();
+
+                    // The edit may have taken the main camera away.
+                    if (this.control != null) this.control.mainChanged("other");
                 }
             } catch (err) { /* transient */ }
         }, this.pollMs * 2);
@@ -1026,5 +1214,8 @@ export default class CameraWall extends Widget {
 
     Dispose() {
         this.Teardown();
+        this.StopControlTimer();
+        if (this.control != null) this.control.stop();
+        this.control = null;
     }
 }

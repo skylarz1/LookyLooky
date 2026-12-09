@@ -55,6 +55,7 @@ public/js/camera/         viewer.js (CameraGrid/CameraPane: tiers, budget, zoom,
                           webcodecsClient.js, msePlayer.js (<video> fallback), audioWorkletProcessor.js
                           — see public/js/camera/README.md
 public/js/widgets/camera-wall.js   the wall widget (story mode via noodleman, or fixed layout)
+public/js/camera/control-client.js the wall's and view board's side of the control channel (register, reconnect, commands, hold)
 public/js/noodleman.js    message bus (+ postMessage / BroadcastChannel bridges)
 public/js/compat.js       Fullscreen shim (iPad prefixed, iPhone emulated), capability detection, HTTPS redirect, banner
 public/cameras.html  camera-view.html  wall.html  setup.html  index.html  camera-1.html
@@ -72,6 +73,8 @@ test/network.js           unreachable cameras: the TCP knock, STREAM_PROBLEM, wa
                           keyframe requests, loss history; DVR first: fallback to the camera and the retry (no instance needed)
 test/control.js           control API with fake pages as plain WebSocket clients: targeting, answers, 404s, auth, replay
                           (no instance needed)
+test/control-pages.js     the real wall and view board following control commands: room/named show, plain grid,
+                          camera outside the board, GM tap, hold, reload, layout switch
 ```
 
 ## Rules

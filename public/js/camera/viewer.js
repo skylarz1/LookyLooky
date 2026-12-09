@@ -1603,6 +1603,29 @@ export class CameraGrid {
     return false;
   }
 
+  /**
+   * Put `cameraId` in the large panel of its zone, exactly as a click does on
+   * the interactive pages (setFocusedCamera): display-only, and the audio focus
+   * moves with it at the current volume and mute.  False, and nothing changes,
+   * on a plain grid or for a camera with no pane on this board.  Control
+   * commands (control-client.js) use this.
+   */
+  featureCamera(cameraId) {
+    if (!this.hasFeaturedSlot() || !cameraId || !this._panes.has(cameraId)) return false;
+    this.setFocusedCamera(cameraId, this._audio.volume ?? 1, this._audio.muted);
+    return true;
+  }
+
+  /** The camera in the large panel: the focused one when it is in one, else the
+   *  primary panel's; null on a plain grid. */
+  mainCameraId() {
+    const f = this._featuredSlot();
+    if (f === null || !this._layout?.slots) return null;
+    if (this._audio.focal && this.isInFeaturedSlot(this._audio.focal)) return this._audio.focal;
+    const stored = this._tempFocus.has(f) ? this._tempFocus.get(f) : f;
+    return this._layout.slots[String(stored)]?.cameraId || null;
+  }
+
   /** Featured zones for the active layout, or null for a plain grid. */
   _featureZones() {
     return featureZonesOf(this._def(), this._slotCount());
