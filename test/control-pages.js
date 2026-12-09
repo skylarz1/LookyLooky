@@ -195,7 +195,7 @@ const brief = (r) => JSON.stringify({ switched: r.switched, notSwitched: r.notSw
 
     // ── control-layout, and a show that arrives while the wall builds the new layout ──
     // The wall's camera list answers 1.5 s late, so the show lands mid-build.
-    await W.p.route('**/api/cameras', async (route) => { await sleep(1500); await route.continue(); });
+    await W.p.route('**/api/cameras', async (route) => { await sleep(1500); await route.continue().catch(() => {}); });
     r = await api('POST', `/api/control/screens/${GM}/layout`, { layout: LB });
     const rs = await show(`screens/${GM}`, { cameraId: 'cpa1' });
     const onB = await until(() => W.p.evaluate((id) => window.__claudiferWall._layout?.id === id && window.__claudiferWall.Ready(), LB), 8000);
