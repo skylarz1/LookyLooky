@@ -593,8 +593,11 @@ GM screen; a TV showing the same room can get its own
 What the pages do with a command:
 - **Wall:** the camera goes into the main pane, as a tap would put it there.
   A wall still loading (or catching up to a new layout) seats it once it is
-  up and answers `pending`. A camera that is not among the wall's previews is
-  reported ("camera not on this wall") and the pane stays.
+  up and answers `pending`; if the wall then cannot show it (the camera is not
+  on it, the layout failed to load, or the wall is not up within 15 s), a
+  second answer with `applied: false` replaces that in `/api/control/screens`.
+  A camera that is not among the wall's previews is reported ("camera not on
+  this wall") and the pane stays.
 - **View board:** on a featured layout the camera swaps into the large
   panel, display-only, as a click does on the dashboard; sound follows it if
   the board plays sound (`&audio=`). A plain grid ("plain grid has no main
@@ -622,6 +625,10 @@ endpoints. The reads are protected too: screens include browser addresses.
 - A switched camera **stays** until the next command or a GM tap. `hold`
   (seconds) sends the screen back to the camera it showed before, after that
   long. A command always wins over an earlier GM tap.
+- **Held commands in a row** are one chain: the screen goes back to the camera
+  it showed before the first of them (hold A for 10 s, then B for 10 s five
+  seconds later: B shows, then the camera from before A). A command without
+  `hold`, or a GM tap, ends the chain and nothing goes back.
 - `source` / `event` are free labels (`"c4"`, `"objective 7 unlocked"`). They
   are kept with the command, shown in `/api/control/screens`, and written to
   the server log with the target, the result and the time (12-hour Eastern).
