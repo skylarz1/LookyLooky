@@ -1,0 +1,203 @@
+/**
+ * The wall and the view board following control commands (issue 26), in a real
+ * browser against a dev instance:
+ *   node test/control-pages.js https://localhost:18443 [http://localhost:18080]
+ * Creates five test-pattern cameras and three layouts through the API (a 6f
+ * room with a fifth camera past the view board's six panes, a second 6f, a
+ * 2x2), opens wall.html / camera-view.html pages and drives them through
+ * /api/control/... .  Needs the control API open (no LOOKY_CONTROL_TOKEN or
+ * admin password, as on docker-compose.dev.yml).  Never point it at the real
+ * instance.
+ */
+const { chromium } = require('playwright');
+const BASE = process.argv[2] || 'https://localhost:18443';
+const API = process.argv[3] || BASE.replace('https:', 'http:').replace(/:\d+$/, ':18080');
+const results = [];
+const check = (name, ok, detail = '') => { results.push(ok); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const CAMS = ['cpa0', 'cpa1', 'cpa2', 'cpa3', 'cpa4'];
+
+async function api(method, path, body) {
+  const r = await fetch(API + path, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  return r.json().catch(() => ({}));
+}
+const screens = async () => (await api('GET', '/api/control/screens')).screens || [];
+const show = (to, body) => api('POST', `/api/control/${to}/show`, body);
+
+/** Poll `fn` until it returns something truthy, up to `ms`; the last value either way. */
+async function until(fn, ms = 8000) {
+  const end = Date.now() + ms;
+  let v;
+  while (Date.now() < end) { v = await fn(); if (v) return v; await sleep(250); }
+  return v;
+}
+
+const wallMain = (p) => p.evaluate(() => ({ sel: window.__claudiferWall.selectedID, dom: document.querySelector('#wall .grid').children[0]?.id || null }));
+const viewMain = (p) => p.evaluate(() => ({ main: window.__claudiferGrid.mainCameraId(), dom: document.getElementById('viewGrid').children[0]?.id || null }));
+const wallIs = async (p, id) => { const m = await wallMain(p); return m.sel === id && m.dom === `card-${id}`; };
+const viewIs = async (p, id) => { const m = await viewMain(p); return m.main === id && m.dom === `card-${id}`; };
+const brief = (r) => JSON.stringify({ switched: r.switched, notSwitched: r.notSwitched, error: r.error });
+
+(async () => {
+  for (const id of CAMS) {
+    await api('POST', '/api/cameras', { id, name: `Control ${id}`, group: 'Control test', force: true, sources: [{ label: 'main', url: 'test:320x180@10' }] });
+  }
+  // cpa4 sits in slot 8: on the wall (a fifth preview), past the six panes of a 6f view board.
+  await api('POST', '/api/layouts', { id: 'ctla', name: 'ctla', gridType: '6f',
+    slots: { 0: { cameraId: 'cpa0' }, 1: { cameraId: 'cpa1' }, 2: { cameraId: 'cpa2' }, 3: { cameraId: 'cpa3' }, 8: { cameraId: 'cpa4' } } });
+  await api('POST', '/api/layouts', { id: 'ctlb', name: 'ctlb', gridType: '6f', slots: { 0: { cameraId: 'cpa1' }, 1: { cameraId: 'cpa0' } } });
+  await api('POST', '/api/layouts', { id: 'ctlg', name: 'ctlg', gridType: '2x2',
+    slots: { 0: { cameraId: 'cpa0' }, 1: { cameraId: 'cpa1' }, 2: { cameraId: 'cpa2' }, 3: { cameraId: 'cpa3' } } });
+
+  const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
+  const pages = [];
+  const open = async (url) => {
+    const ctx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1280, height: 800 } });
+    const p = await ctx.newPage();
+    const errors = []; p.on('pageerror', (e) => errors.push(e.message));
+    await p.goto(BASE + url); await p.waitForTimeout(4000);
+    const o = { p, ctx, errors, url };
+    pages.push(o);
+    return o;
+  };
+
+  try {
+    // ── Registration ──
+    const W = await open('/wall.html?layout=ctla&screen=test-gm&audio=none');
+    const V = await open('/camera-view.html?layout=ctla');
+    const reg = await until(async () => {
+      const s = (await screens()).filter((x) => x.layout === 'ctla');
+      const w = s.find((x) => x.page === 'wall'), v = s.find((x) => x.page === 'view');
+      return w && v && w.mainCameraId === 'cpa0' && v.mainCameraId === 'cpa0' ? s : null;
+    });
+    const regW = reg && reg.find((x) => x.page === 'wall'), regV = reg && reg.find((x) => x.page === 'view');
+    check('register: a named wall and an unnamed view board register with their layout and main camera',
+      !!regW && regW.screen === 'test-gm' && !!regV && regV.screen === null, JSON.stringify(reg));
+
+    // ── A room-wide show moves both ──
+    let r = await show('layouts/ctla', { cameraId: 'cpa2', source: 'test', event: 'room-wide' });
+    let okW = await until(() => wallIs(W.p, 'cpa2'), 3000), okV = await until(() => viewIs(V.p, 'cpa2'), 3000);
+    check('show (room): the named wall and the unnamed view board both put the camera in the main pane',
+      r.switched?.length === 2 && r.notSwitched?.length === 0 && okW && okV, brief(r) + ' ' + JSON.stringify([await wallMain(W.p), await viewMain(V.p)]));
+
+    // ── A named show moves only the named page ──
+    r = await show('screens/test-gm', { cameraId: 'cpa1' });
+    okW = await until(() => wallIs(W.p, 'cpa1'), 3000);
+    await sleep(500);
+    okV = await viewIs(V.p, 'cpa2');
+    check('show (named): only the named wall moves, the view board stays',
+      r.switched?.length === 1 && r.switched[0].screen === 'test-gm' && okW && okV, brief(r) + ' ' + JSON.stringify([await wallMain(W.p), await viewMain(V.p)]));
+
+    // ── A camera outside the board: reported, not forced ──
+    r = await show('layouts/ctla', { cameraId: 'cpa4' });
+    okW = await until(() => wallIs(W.p, 'cpa4'), 3000);
+    okV = await viewIs(V.p, 'cpa2');
+    const outV = (r.notSwitched || []).find((x) => x.page === 'view');
+    check('show: a camera not among the view board\'s panes is reported ("camera not in this layout") and nothing moves; the wall, which has it, switches',
+      r.switched?.length === 1 && r.switched[0].page === 'wall' && outV && outV.reason === 'camera not in this layout' && okW && okV, brief(r));
+    const wallOut = await W.p.evaluate(() => { const before = window.__claudiferWall.selectedID; const res = window.__claudiferWall.ControlShow('no-such-camera', { id: 0 }); return { res, same: window.__claudiferWall.selectedID === before }; });
+    check('show: the wall reports a camera it has no preview of ("camera not on this wall") and keeps its main pane',
+      wallOut.res.applied === false && wallOut.res.reason === 'camera not on this wall' && wallOut.same, JSON.stringify(wallOut));
+
+    // ── A plain grid has no main pane ──
+    {
+      const G = await open('/camera-view.html?layout=ctlg');
+      await until(async () => (await screens()).some((x) => x.layout === 'ctlg'));
+      const order = () => G.p.evaluate(() => [...document.getElementById('viewGrid').children].map((c) => c.id).join(','));
+      const before = await order();
+      r = await show('layouts/ctlg', { cameraId: 'cpa3' });
+      await sleep(500);
+      const after = await order();
+      check('show: a plain grid answers "plain grid has no main pane" and nothing moves',
+        r.switched?.length === 0 && r.notSwitched?.length === 1 && r.notSwitched[0].reason === 'plain grid has no main pane' && before === after, brief(r) + ` ${before} -> ${after}`);
+      await G.ctx.close();
+    }
+
+    // ── A GM tap is reported as manual, and the next command wins over it ──
+    await W.p.click('#wall #card-cpa3');
+    const tapped = await until(async () => { const s = (await screens()).find((x) => x.screen === 'test-gm'); return s && s.mainCameraId === 'cpa3' && s.manual ? s : null; }, 3000);
+    check('tap: a GM tap still changes the wall\'s main pane and is reported with manual: true', !!tapped && await wallIs(W.p, 'cpa3'), JSON.stringify(tapped));
+    r = await show('screens/test-gm', { cameraId: 'cpa0' });
+    okW = await until(() => wallIs(W.p, 'cpa0'), 3000);
+    const after = await until(async () => { const s = (await screens()).find((x) => x.screen === 'test-gm'); return s && s.mainCameraId === 'cpa0' && !s.manual ? s : null; }, 3000);
+    check('tap: the next command wins over the tap (no lockout)', okW && !!after, brief(r));
+
+    // ── hold: back to the camera before ──
+    await show('layouts/ctla', { cameraId: 'cpa2' });
+    await until(() => wallIs(W.p, 'cpa2'), 3000);
+    r = await show('layouts/ctla', { cameraId: 'cpa3', hold: 3 });
+    const heldW = await until(() => wallIs(W.p, 'cpa3'), 2000), heldV = await until(() => viewIs(V.p, 'cpa3'), 2000);
+    await sleep(3500);
+    const backW = await until(() => wallIs(W.p, 'cpa2'), 2000), backV = await until(() => viewIs(V.p, 'cpa2'), 2000);
+    check('hold: both pages show the camera, then go back to the one before when the hold runs out',
+      r.switched?.length === 2 && heldW && heldV && backW && backV, brief(r) + ' ' + JSON.stringify([await wallMain(W.p), await viewMain(V.p)]));
+
+    // ── A reloaded page comes back on the last commanded camera ──
+    await show('layouts/ctla', { cameraId: 'cpa1' });
+    await until(() => viewIs(V.p, 'cpa1'), 3000);
+    await V.p.reload(); await W.p.reload();
+    const reV = await until(() => viewIs(V.p, 'cpa1'), 10000), reW = await until(() => wallIs(W.p, 'cpa1'), 10000);
+    check('reload: a reloaded wall and view board come back on the last commanded camera', reV && reW,
+      JSON.stringify([await wallMain(W.p), await viewMain(V.p)]));
+
+    // ── A replayed hold goes back to the reloaded page's own default camera ──
+    await show('layouts/ctla', { cameraId: 'cpa3', hold: 7 });
+    await until(() => viewIs(V.p, 'cpa3'), 3000);
+    await V.p.reload();
+    const rhV = await until(() => viewIs(V.p, 'cpa3'), 5000);
+    const rhBack = await until(() => viewIs(V.p, 'cpa0'), 9000), rhW = await until(() => wallIs(W.p, 'cpa1'), 2000);
+    check('hold (replayed): a page reloaded during a hold shows the camera, then its own default; the other page goes back to the camera it had',
+      rhV && rhBack && rhW, JSON.stringify([await wallMain(W.p), await viewMain(V.p)]));
+
+    // ── control-layout ──
+    r = await api('POST', '/api/control/screens/test-gm/layout', { layout: 'ctlb' });
+    const onB = await until(() => W.p.evaluate(() => window.__claudiferWall._layout?.id === 'ctlb' && window.__claudiferWall.Ready()), 8000);
+    const regB = await until(async () => { const s = (await screens()).find((x) => x.screen === 'test-gm'); return s && s.layout === 'ctlb' && s.mainCameraId === 'cpa1' ? s : null; }, 3000);
+    check('layout: a wall in fixed-layout mode switches to the commanded layout and reports it', r.switched?.length === 1 && onB && !!regB, brief(r) + ' ' + JSON.stringify(regB));
+    await W.p.reload();
+    const reB = await until(() => W.p.evaluate(() => window.__claudiferWall?._layout?.id === 'ctlb' && window.__claudiferWall.Ready()), 10000);
+    check('layout: a reloaded named wall comes back on the commanded layout', !!reB);
+
+    {
+      const T = await open('/camera-view.html?layout=ctla&screen=test-tv');
+      await until(async () => (await screens()).some((x) => x.screen === 'test-tv'));
+      r = await api('POST', '/api/control/screens/test-tv/layout', { layout: 'ctlb' });
+      const tv = await until(() => T.p.evaluate(() => window.__claudiferGrid._layout?.id === 'ctlb' && document.title === 'LookyLooky - ctlb'), 5000);
+      const regT = await until(async () => { const s = (await screens()).find((x) => x.screen === 'test-tv'); return s && s.layout === 'ctlb' ? s : null; }, 3000);
+      check('layout: a named view board switches layout and reports it', r.switched?.length === 1 && tv && !!regT, brief(r));
+      check('control pages (named view board): no page errors', T.errors.length === 0, T.errors.join(' | '));
+      await T.ctx.close();
+    }
+    {
+      const S = await open('/wall.html?storyid=1&screen=story-gm');
+      await until(async () => (await screens()).some((x) => x.screen === 'story-gm'));
+      r = await api('POST', '/api/control/screens/story-gm/layout', { layout: 'ctlb' });
+      check('layout: a wall in story mode does not switch ("layout follows the story")',
+        r.notSwitched?.length === 1 && r.notSwitched[0].reason === 'layout follows the story', brief(r));
+      await S.ctx.close();
+    }
+
+    // ── The dashboard does not register ──
+    {
+      await sleep(1500);   // the pages closed above have dropped off
+      const n0 = (await screens()).length;
+      const D = await open('/cameras.html');
+      await sleep(1000);
+      const n1 = (await screens()).length;
+      check('dashboard: cameras.html does not register as a screen', n1 === n0, `${n0} -> ${n1}`);
+      await D.ctx.close();
+    }
+
+    check('control pages (wall, view board): no page errors', W.errors.length === 0 && V.errors.length === 0, [...W.errors, ...V.errors].join(' | '));
+  } catch (err) {
+    check('control pages: no exception', false, err.stack);
+  } finally {
+    for (const o of pages) await o.ctx.close().catch(() => {});
+    await browser.close();
+    for (const id of ['ctla', 'ctlb', 'ctlg']) await api('DELETE', `/api/layouts/${id}`);
+    for (const id of CAMS) await api('DELETE', `/api/cameras/${id}`);
+  }
+  const failed = results.filter((x) => !x).length;
+  console.log(`\n${results.length - failed}/${results.length} checks passed`);
+  process.exit(failed ? 1 : 0);
+})();
