@@ -339,7 +339,12 @@ export default class CameraWall extends Widget {
 
         // The layout changed while this one was building (a control-layout
         // replayed right after the page loaded, a story update): build that.
-        if (this.LayoutID() !== layoutID) this.Build();
+        if (this.LayoutID() !== layoutID) {
+            this.Build();
+            return;
+        }
+
+        if (this.Ready()) this.SettleControl();
     }
 
     async Start(layoutID) {
@@ -460,15 +465,6 @@ export default class CameraWall extends Widget {
         if (String(this.pendingStoryID) === String(this.storyID))
             this.pendingCameraID = null;
 
-        // The same for a control command's camera, which was answered
-        // "pending": say so when the wall turned out not to have it.
-        const asked = this.controlPending;
-        this.controlPending = null;
-        const seated = asked != null && this.selectedID === asked.cameraID;
-        if (asked != null && !seated && this.control != null)
-            this.control.result(asked.id, { applied: false, reason: "camera not on this wall" });
-        if (this.control != null) this.control.mainChanged(seated ? "command" : "other");
-
         this.StartPolling(layoutID);
     }
 
@@ -548,15 +544,13 @@ export default class CameraWall extends Widget {
 
         const previews = this.PreviewCameras(layout);
 
-        // A camera the objective in play, or a control command, asked for
-        // before this wall was up. Each clears the other: the newer one wins.
+        // A camera the objective in play asked for before this wall was up.
+        // (A control command's camera is seated by SettleControl once the
+        // build is done.)
         if (this.pendingCameraID != null
             && String(this.pendingStoryID) === String(this.storyID)
             && previews.indexOf(this.pendingCameraID) !== -1)
             this.selectedID = this.pendingCameraID;
-
-        if (this.controlPending != null && previews.indexOf(this.controlPending.cameraID) !== -1)
-            this.selectedID = this.controlPending.cameraID;
 
         // Nothing selected yet, or the selection has gone from the layout:
         // fall back to the first, so the main pane always has something.
@@ -942,12 +936,7 @@ export default class CameraWall extends Widget {
 
     /** A camera FollowObjective could not put up yet, on a wall that now can. */
     ApplyPendingCamera() {
-        const asked = this.controlPending;
-        if (asked != null) {
-            this.controlPending = null;
-            if (!this.Select(asked.cameraID, "command") && this.control != null)
-                this.control.result(asked.id, { applied: false, reason: "camera not on this wall" });
-        }
+        this.SettleControl();
 
         const id = this.pendingCameraID;
         if (id == null || String(this.pendingStoryID) !== String(this.storyID)) return;
@@ -995,10 +984,28 @@ export default class CameraWall extends Widget {
         return previews.length > 0 ? previews[0] : null;
     }
 
+    /**
+     * The wall is up on the layout it should show: seat a control command's
+     * camera that waited for it (answered "pending"; say so if the wall turns
+     * out not to have it), and report the main pane. A Select() of panes
+     * already on screen, so nothing reconnects.
+     */
+    SettleControl() {
+        const asked = this.controlPending;
+        this.controlPending = null;
+
+        let how = "other";
+        if (asked != null) {
+            if (this.Select(asked.cameraID, "command")) how = "command";
+            else if (this.control != null) this.control.result(asked.id, { applied: false, reason: "camera not on this wall" });
+        }
+
+        if (this.control != null) this.control.mainChanged(how);
+    }
+
     ControlShow(cameraID, o = {}) {
         // Mid-build, or still catching up to a new layout: held, and seated
-        // once the wall is up (Start, or Build through ApplyPendingCamera),
-        // as FollowObjective's camera is.
+        // once the wall is up (SettleControl), as FollowObjective's camera is.
         if (!this.Ready()) {
             this.controlPending = { cameraID: cameraID, id: o.revert ? null : o.id };
             this.pendingCameraID = null;
