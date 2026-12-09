@@ -20,6 +20,7 @@ const { Store, parseImport, DATA_DIR, readJson, writeJson } = require('./config'
 const { CameraManager } = require('./cameras');
 const { Recorder } = require('./recordings');
 const { StreamHub } = require('./ws-server');
+const { Control } = require('./control');
 const { Metrics } = require('./metrics');
 const { LossLog } = require('./loss-log');
 const { Router, sendError, sendFile, checkAuth, cors } = require('./http-util');
@@ -36,7 +37,8 @@ const store = new Store();
 const manager = new CameraManager(store);
 const recorder = new Recorder(manager);
 const allowed = String(process.env.LOOKY_ALLOWED_ORIGINS || '*').split(',').map((s) => s.trim());
-const hub = new StreamHub(manager, { allowedOrigins: allowed });
+const control = new Control({ store, manager });
+const hub = new StreamHub(manager, { allowedOrigins: allowed, control });
 manager.hub = hub;
 const metrics = new Metrics(manager, hub);
 manager.metrics = metrics;
@@ -51,7 +53,7 @@ const info = {
 
 const router = new Router();
 legacy.register(router, manager);
-const { importFiles } = api.register(router, { store, manager, recorder, hub, info, metrics, lossLog });
+const { importFiles } = api.register(router, { store, manager, recorder, hub, info, metrics, lossLog, control });
 
 /* --- first boot: seed from the mounted config folder ----------------------- */
 

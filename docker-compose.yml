@@ -26,6 +26,9 @@ services:
       # LOOKY_PUBLIC_HTTP_PORT: "8080"
       # Protect the dashboard and every write endpoint (user "admin" unless LOOKY_ADMIN_USER is set):
       # LOOKY_ADMIN_PASSWORD: "change-me"
+      # Token for the control API (C4 switching screens), sent as "Authorization: Bearer <token>".
+      # Without it or the admin password, anyone on the network can switch the screens:
+      # LOOKY_CONTROL_TOKEN: "a-long-random-string"
       # Pages from another stack's origin that may embed the wall / call the API (default "*"):
       # LOOKY_ALLOWED_ORIGINS: "https://noodleman.example.lan"
       # Terminate TLS elsewhere instead (reverse proxy): LOOKY_HTTPS: "0"

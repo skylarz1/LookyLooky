@@ -38,7 +38,9 @@ server/compat-copy.js     the H.264 copy: libx264 re-encode of a stream for view
 server/fmp4.js            streaming fragmented-MP4 parser (avcC/hvcC → WebCodecs description, dOps)
 server/protocol.js        binary wire protocol — MUST match public/js/camera/webcodecsClient.js
 server/ws-server.js       /cameras/stream: subscribe {cameraId, quality, audio:'opus'|'pcm'|'none', audioEnabled, compat}, thumbs,
-                          audio gating
+                          audio gating; the control-* messages (header comment = the contract the wall/view pages build against)
+server/control.js         control API (/api/control/...): registered screens, commands to a layout or a screen name,
+                          answers with a ~2 s timeout, in-memory last command per layout/name replayed on (re)connect
 server/mjpeg.js           thumbnails/MJPEG/snapshots decoded from the running session's fMP4 (no extra camera connection)
 server/cameras.js         camera list/status, sessions, keep-warm, recycle, stray reaping, probing
 server/api.js             REST API (see README)    server/config.js  persistence, defaults, XML/JSON import parsers
@@ -68,6 +70,8 @@ test/compat.js            the H.264 copy over real sockets: served, shared, cap,
                           (no instance needed; FFmpeg with libx264/libx265 on PATH)
 test/network.js           unreachable cameras: the TCP knock, STREAM_PROBLEM, wait-then-restart; packet loss: held frames,
                           keyframe requests, loss history; DVR first: fallback to the camera and the retry (no instance needed)
+test/control.js           control API with fake pages as plain WebSocket clients: targeting, answers, 404s, auth, replay
+                          (no instance needed)
 ```
 
 ## Rules
