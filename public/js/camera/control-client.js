@@ -25,6 +25,14 @@
  *
  * Commands are carried out one at a time, in order: a replayed control-layout
  * is applied before the camera command replayed right after it.
+ *
+ * hold: when it runs out the page goes back to the camera it showed before
+ * the command, unless another command or a GM tap came first.  Held commands
+ * in a row are one chain: each keeps the camera from before the FIRST of them,
+ * so the page ends where it was before the chain (show A for 10 s, then B for
+ * 10 s five seconds later: B shows, then the camera from before A).  A command
+ * without hold, or a GM tap, ends the chain and nothing goes back.  A replayed
+ * hold on a freshly loaded page goes back to the page's default camera.
  */
 
 const RETRY_MIN_MS = 1000;
@@ -41,8 +49,9 @@ export class ControlClient {
     this.retryMs = RETRY_MIN_MS;
     this.retryTimer = null;
     this.queue = Promise.resolve();
-    this.hold = null;        // { timer, cameraId, revertTo }  revertTo null = the page's default camera
-    this.known = { layout: null, main: null };   // what the page shows, as last told
+    this.hold = null;        // { timer, id, cameraId, revertTo }  revertTo null = the page's default camera
+    this.openTimer = null;
+    this.known = { layout: null, main: null, manual: false };   // what the page shows, as last told
     this.sent = null;        // what the server was last told, on this socket
     this.last = null;        // the last camera command carried out: { sig, movedSince }
     this.stopped = false;
@@ -53,6 +62,7 @@ export class ControlClient {
   stop() {
     this.stopped = true;
     clearTimeout(this.retryTimer);
+    clearTimeout(this.openTimer);
     this._cancelHold();
     const ws = this.ws;
     this.ws = null;
@@ -67,12 +77,17 @@ export class ControlClient {
     try { ws = new WebSocket(this.wsUrl); } catch { this._retry(); return; }
     this.ws = ws;
     ws.onopen = () => {
-      this.retryMs = RETRY_MIN_MS;
-      this.known = { layout: this._layout(), main: this._main() };
+      // The backoff starts over only once the socket proved itself (a message,
+      // or 5 s open): a proxy that accepts and closes at once must not get
+      // every page reconnecting once a second.
+      clearTimeout(this.openTimer);
+      this.openTimer = setTimeout(() => { this.retryMs = RETRY_MIN_MS; }, 5000);
+      this.known = { layout: this._layout(), main: this._main(), manual: false };
       this.sent = { ...this.known };
       this._send({ action: 'control-hello', screen: this.screen, page: this.page, layout: this.known.layout, mainCameraId: this.known.main });
     };
     ws.onmessage = (e) => {
+      this.retryMs = RETRY_MIN_MS;
       if (typeof e.data !== 'string') return;
       let m;
       try { m = JSON.parse(e.data); } catch { return; }
@@ -81,6 +96,7 @@ export class ControlClient {
     ws.onerror = () => { /* onclose follows */ };
     ws.onclose = () => {
       if (this.ws !== ws) return;
+      clearTimeout(this.openTimer);
       this.ws = null;
       this.sent = null;
       this._retry();
@@ -130,12 +146,12 @@ export class ControlClient {
       return;
     }
 
-    // Where the hold goes back to.  A replay goes back to the page's default
-    // camera, except on a reconnect in the middle of this page's own hold.
+    // Where a hold goes back to: inside a chain of held commands (or on a
+    // reconnect during one), the camera from before the chain; otherwise the
+    // camera now, or for a replay the page's default camera.
     let revertTo;
-    if (!m.replay) revertTo = this._main();
-    else if (this.hold && this.hold.cameraId === cameraId) revertTo = this.hold.revertTo;
-    else revertTo = null;
+    if (this.hold) revertTo = this.hold.revertTo;
+    else revertTo = m.replay ? null : this._main();
     this._cancelHold();
 
     const r = await this._call(() => this.a.show(cameraId, { id: m.id, replay: m.replay === true }));
@@ -145,7 +161,7 @@ export class ControlClient {
 
     const hold = Number(m.hold);
     if (hold > 0 && revertTo !== cameraId) {
-      const h = { cameraId, revertTo };
+      const h = { id: m.id, cameraId, revertTo };
       h.timer = setTimeout(() => this._enqueue(() => this._endHold(h)), hold * 1000);
       this.hold = h;
     }
@@ -188,7 +204,12 @@ export class ControlClient {
 
   /* --- the page's side --------------------------------------------------------- */
 
-  result(id, r) { if (id != null) this._result(id, r); }
+  result(id, r) {
+    if (id == null) return;
+    // A held camera that never made it up: nothing to go back from.
+    if (!r.applied && this.hold && this.hold.id === id) this._cancelHold();
+    this._result(id, r);
+  }
 
   mainChanged(how = 'other') {
     const main = this._main();
@@ -198,7 +219,8 @@ export class ControlClient {
       this._cancelHold();                  // "unless another command or a GM tap came first"
       if (this.last) this.last.movedSince = true;
     }
-    this._state(how === 'tap');
+    this.known.manual = how === 'tap';
+    this._state();
   }
 
   layoutChanged() {
@@ -206,18 +228,24 @@ export class ControlClient {
     if (layout === this.known.layout) return;
     this.known.layout = layout;
     this.known.main = this._main();
+    this.known.manual = false;
     this._cancelHold();
     this.last = null;
-    this._state(false);
+    this._state();
   }
 
-  /** control-state with what changed since the server was last told (layout only when it changed). */
-  _state(manual) {
+  /**
+   * control-state with what changed since the server was last told (layout
+   * only when it changed).  A change of `manual` alone is sent too: a command
+   * to the camera a GM tapped up clears it.
+   */
+  _state() {
     if (this.sent == null) return;         // not registered: the next hello carries it
-    const msg = { action: 'control-state', manual };
-    if (this.known.layout !== this.sent.layout) msg.layout = this.known.layout;
-    if (this.known.main !== this.sent.main || manual) msg.mainCameraId = this.known.main;
-    if (!('layout' in msg) && !('mainCameraId' in msg)) return;
+    const k = this.known;
+    const msg = { action: 'control-state', manual: k.manual };
+    if (k.layout !== this.sent.layout) msg.layout = k.layout;
+    if (k.main !== this.sent.main || k.manual) msg.mainCameraId = k.main;
+    if (!('layout' in msg) && !('mainCameraId' in msg) && k.manual === this.sent.manual) return;
     if (this._send(msg)) this.sent = { ...this.known };
   }
 }
