@@ -421,10 +421,33 @@ async function measureTones(p) {
       await ctx.close();
     }
     {
-      const { p, ctx } = await open('/camera-view.html?layout=compat&decoder=webcodecs', { init: broken });
+      const { p, ctx, errors } = await open('/camera-view.html?layout=compat&decoder=webcodecs', { init: broken });
       await p.waitForTimeout(4000);
       const st = await paneState(p, 'hevc');
       check('H.264 copy: ?decoder=webcodecs never asks for it', !st.compat && !st.onCopy && st.frames === 0, JSON.stringify(st));
+      // Issue 22: nothing left to try → not a black pane, but "can't play" in plain words (after 10 s, not before).
+      const early = await cover(p, 'hevc');
+      await p.waitForTimeout(9000);
+      const text = await cover(p, 'hevc'), tone = await cover(p, 'tone0');
+      check('can’t decode: no cover during the first seconds', early === '', early);
+      check('can’t decode: the pane says "Can’t play … H.265 video on this PC" with the hint and since when',
+        /^Can.t play this camera here This browser can.t play H\.265 video on this PC\. Try Chrome with graphics acceleration turned on, or update the graphics driver\./.test(text) && SINCE.test(text), text || 'no cover');
+      check('can’t decode: the H.264 pane on the same page plays, no cover', tone === '' && (await paneState(p, 'tone0')).frames > 20, tone);
+      await p.waitForTimeout(5500);   // the next report
+      const me = ((await api('GET', '/api/stats?viewers=1')).viewers || []).filter((v) => v.cameraId === 'hevc' && v.report);
+      const r = me.length === 1 ? me[0].report : null;
+      check('can’t decode: the viewer report carries cantDecode, the path and the decoder’s last error',
+        r && r.cantDecode === true && r.path === 'webcodecs' && /EncodingError: Decoding error/.test(r.decoderError || '') && r.decoderOutputs === 0,
+        JSON.stringify(me.map((v) => v.report && { cantDecode: v.report.cantDecode, path: v.report.path, decoderError: v.report.decoderError, decoderOutputs: v.report.decoderOutputs })));
+      const tr = ((await api('GET', '/api/stats?viewers=1')).viewers || []).find((v) => v.cameraId === 'tone0' && v.report);
+      check('can’t decode: a playing pane reports cantDecode false', tr && tr.report.cantDecode === false && tr.report.fps > 0, JSON.stringify(tr?.report && { cantDecode: tr.report.cantDecode, fps: tr.report.fps }));
+      const s = await open('/stats.html');
+      await s.p.waitForTimeout(3000);
+      const notes = await s.p.evaluate(() => [...document.querySelectorAll('#viewers tr')].filter((row) => row.cells.length > 4 && /HEVC/.test(row.cells[2].textContent)).map((row) => row.cells[row.cells.length - 1].textContent));
+      check('can’t decode: /stats shows it and the decoder error in the viewer’s notes',
+        notes.length === 1 && /can.t decode/.test(notes[0]) && /EncodingError: Decoding error/.test(notes[0]), JSON.stringify(notes));
+      check('can’t decode: no page errors', errors.length === 0 && s.errors.length === 0, [...errors, ...s.errors].join(' | '));
+      await s.ctx.close();
       await ctx.close();
     }
     {

@@ -129,7 +129,12 @@ test/control-pages.js     the real wall and view board following control command
   silent 5 s after its first keyframe was fed (not while it waits for one:
   a long GOP sends only deltas for seconds) moves to `<video>`, then the
   copy, for that pane on that page only (a timer is no hard evidence).
-  `?decoder=h264` forces it, `?decoder=webcodecs|mse` never use it. The copy is a raw-fMP4 consumer
+  `?decoder=h264` forces it, `?decoder=webcodecs|mse` never use it. **Nothing
+  left to try** (on the copy, or `?decoder=` pins the path) and nothing drawn
+  10 s after the path's first keyframe: the pane says "Can't play this camera
+  here" (`cant-decode`, `_checkCantDecode`) and the report sends
+  `cantDecode: true` (issue 22; report fields listed above `cleanReport`).
+  It never shows while a switch to the copy is pending. The copy is a raw-fMP4 consumer
   of the passthrough session (no second camera connection, no restart of the
   passthrough FFmpeg), runs only while it has viewers, is shared, and at most
   `compat.maxCopies` run (then `{type:'compat-full'}` and a cover). Each

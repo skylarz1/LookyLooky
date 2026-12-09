@@ -84,7 +84,18 @@ const THUMB_CAP = 512 * 1024;
 const nowMs = () => Number(process.hrtime.bigint() / 1000n) / 1000;  // stream-session's PTS clock
 let nextId = 1;
 
-/** A viewer's report, reduced to the fields and types the statistics page shows. */
+/**
+ * A viewer's report, reduced to the fields and types the statistics page shows.
+ * Sent by webcodecsClient.js `_sendReport` every 5 s; in /api/stats?viewers=1 as `viewers[].report`.
+ * The decoder fields (what /stats shows in a viewer's Notes):
+ *   path            'webcodecs' | 'mse' (the <video> fallback) | 'h264-copy' (the server's H.264 copy) — what decodes now
+ *   software        true when WebCodecs runs without hardware decode
+ *   codec, mseCodec the stream's codec string, and what <video> would be asked for (null: <video> can't play it)
+ *   decoderOutputs  frames the VideoDecoder has put out since the pane started
+ *   decoderError    the last decoder or <video> error, e.g. "EncodingError: Decoding error." (≤ 120 chars, null: none)
+ *   cantDecode      true while the pane shows "Can't play this camera here": data arrives, nothing is left to try,
+ *                   and no frame was drawn
+ */
 function cleanReport(msg) {
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const spread = (o) => (o && typeof o === 'object' ? { p50: num(o.p50), p95: num(o.p95), max: num(o.max) } : null);
@@ -94,6 +105,7 @@ function cleanReport(msg) {
   out.software = msg.software === true;
   out.mse = msg.mse === true;
   out.compat = msg.compat === true;
+  out.cantDecode = msg.cantDecode === true;
   out.path = ['webcodecs', 'mse', 'h264-copy'].includes(msg.path) ? msg.path : null;
   out.codec = text(msg.codec, 40);
   out.mseCodec = text(msg.mseCodec, 40);
