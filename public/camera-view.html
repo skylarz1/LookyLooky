@@ -1,9 +1,11 @@
 <!DOCTYPE html>
 <!--
   LookyLooky view-only board (the Claudifer viewer), served at
-  /camera-view.html?layout=<id or name>[&quality=high|low][&audio=none|first|all|<camera id>] (also /view).
+  /camera-view.html?layout=<id or name>[&quality=high|low][&audio=none|first|all|<camera id>][&screen=<name>] (also /view).
   Streams connect to /cameras/stream on this server, and a browser without WebCodecs gets a thumbnail-only
   board with a banner instead of a black page. audio: which cameras are heard (default none).
+  The board follows control commands (README "Control API"): on a featured layout a camera command swaps
+  that camera into the large panel, display-only; screen names the board, e.g. &screen=temple-tv.
 -->
 <html lang="en">
 <head>
@@ -107,6 +109,7 @@
 
   <script type="module">
     import { CameraGrid } from '/js/camera/viewer.js';
+    import { ControlClient } from '/js/camera/control-client.js';
 
     const BASE = '';
     const POLL_MS = 5000;
@@ -162,7 +165,9 @@
     (async function init() {
       if (!checkSecureContext()) return;
 
-      const want = new URLSearchParams(location.search).get('layout');
+      const params = new URLSearchParams(location.search);
+      // Changed by a control-layout command (the layout poll below follows it).
+      let want = params.get('layout');
 
       let layouts;
       try {
@@ -187,6 +192,7 @@
         return;
       }
 
+      let current = layout;
       document.title = `LookyLooky - ${layout.name}`;
 
       // Match the dashboard's playout buffer and decode budget so a pane
@@ -241,21 +247,60 @@
       // ?audio=none|first|all|<camera id>: what the board plays.  Without it
       // a board stays silent, as before.  The browser still waits for a tap
       // before any sound; the grid shows "Tap for sound" until then.
-      const audio = (new URLSearchParams(location.search).get('audio') || '').trim();
-      if (audio && audio !== 'none' && audio !== 'off') {
+      const audio = (params.get('audio') || '').trim();
+      function applyAudio(layout) {
+        if (!audio || audio === 'none' || audio === 'off') return;
         const inLayout = Object.values(layout.slots || {}).map((s) => s && s.cameraId)
           .filter((id) => id && cameras.some((c) => c.id === id));
         const focal = ['first', 'all', 'on'].includes(audio) ? inLayout[0] : audio;
         if (focal) grid.setFocusedCamera(focal, 1, false);
         if (audio === 'all') for (const id of inLayout) if (id !== focal) grid.setPaneAudio(id, true);
       }
+      applyAudio(layout);
+
+      // What the large panel shows with no command: a replayed hold goes back to it.
+      let defaultMain = grid.mainCameraId();
+
+      // Control commands (server/ws-server.js header).  A camera goes into the
+      // large panel as a click would put it there (sound follows it when this
+      // board plays sound); a plain grid, or a camera not on this board, is
+      // reported and nothing moves.
+      const control = new ControlClient({
+        wsUrl: STREAM_URL, screen: params.get('screen'), page: 'view',
+        adapter: {
+          layout: () => current.id,
+          mainCameraId: () => grid.mainCameraId(),
+          defaultCameraId: () => defaultMain,
+          show(cameraId) {
+            if (!grid.hasFeaturedSlot()) return { applied: false, reason: 'plain grid has no main pane' };
+            if (!grid.featureCamera(cameraId)) return { applied: false, reason: 'camera not in this layout' };
+            control.mainChanged('command');
+            return { applied: true };
+          },
+          async switchLayout(id) {
+            const fresh = resolveLayout((await fetchJSON('/api/layouts')).layouts || [], id);
+            if (!fresh) return { applied: false, reason: `no layout '${id}'` };
+            want = fresh.id;
+            if (fresh.id === current.id) return { applied: true };
+            current = fresh;
+            grid.setLayout(fresh, cameras);
+            document.title = `LookyLooky - ${fresh.name}`;
+            applyAudio(fresh);
+            defaultMain = grid.mainCameraId();
+            control.layoutChanged();
+            return { applied: true };
+          },
+        },
+      }).start();
 
       // Pick up layout edits made on the dashboard without needing a reload.
       setInterval(async () => {
         try {
           const fresh = resolveLayout((await fetchJSON('/api/layouts')).layouts || [], want);
           if (fresh && JSON.stringify(fresh) !== JSON.stringify(grid._layout)) {
+            current = fresh;
             grid.setLayout(fresh, cameras);
+            control.mainChanged('other');
           }
         } catch { /* transient */ }
       }, POLL_MS * 2);
