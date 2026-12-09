@@ -71,6 +71,9 @@ export default class CameraWall extends Widget {
     static WIDE_PANES_PER_ROW = 4;
     static PREVIEW_PANES = 12;
 
+    /** How long a control command answered "pending" waits for the wall to be up. */
+    static CONTROL_WAIT_MS = 15000;
+
     /** Previews per row: three for up to six, four past that. */
     static PerRow(previews) {
         return previews <= 2 * CameraWall.PANES_PER_ROW ? CameraWall.PANES_PER_ROW : CameraWall.WIDE_PANES_PER_ROW;
@@ -134,8 +137,12 @@ export default class CameraWall extends Widget {
         this.pendingStoryID = null;
 
         // A camera a control command asked for while the wall was on its way
-        // ({ cameraID, id }); see ControlShow.
+        // ({ cameraID, id }), and a control-layout still loading (its id); see
+        // ControlShow / ControlLayout. Both were answered "pending".
         this.controlPending = null;
+        this.controlLayoutID = null;
+        this.controlTimer = null;
+        this.lastMessage = null;
         this.control = null;
 
         // Audio follows the main pane. Off to begin with, and remembered per
@@ -257,6 +264,7 @@ export default class CameraWall extends Widget {
 
     Message(title, detail, actionUrl, actionText) {
         this.Teardown();
+        this.lastMessage = title;
 
         // Only an http(s) address becomes a link. The url is built from an operator-entered
         // setting, and this keeps a javascript: value from being made clickable here.
@@ -344,7 +352,10 @@ export default class CameraWall extends Widget {
             return;
         }
 
+        // Up: seat what control asked for. Built but not up (the build ended
+        // on an error screen): what was answered "pending" did not happen.
         if (this.Ready()) this.SettleControl();
+        else this.FailControl(this.lastMessage || "the wall could not show its layout");
     }
 
     async Start(layoutID) {
@@ -967,7 +978,7 @@ export default class CameraWall extends Widget {
                 mainCameraId: () => (this.Ready() ? this.selectedID : null),
                 defaultCameraId: () => this.DefaultCamera(),
                 show: (cameraID, o) => this.ControlShow(cameraID, o),
-                switchLayout: (layout) => this.ControlLayout(layout),
+                switchLayout: (layout, o) => this.ControlLayout(layout, o),
             },
         }).start();
     }
@@ -993,6 +1004,8 @@ export default class CameraWall extends Widget {
     SettleControl() {
         const asked = this.controlPending;
         this.controlPending = null;
+        this.controlLayoutID = null;
+        this.StopControlTimer();
 
         let how = "other";
         if (asked != null) {
@@ -1003,27 +1016,68 @@ export default class CameraWall extends Widget {
         if (this.control != null) this.control.mainChanged(how);
     }
 
+    /**
+     * What was answered "pending" did not happen: say so (applied: false)
+     * and drop it. A build that ended on an error screen, or a wall that is
+     * still not up after CONTROL_WAIT_MS (no story yet, cameras switched off).
+     */
+    FailControl(reason) {
+        const asked = this.controlPending;
+        const layoutID = this.controlLayoutID;
+        this.controlPending = null;
+        this.controlLayoutID = null;
+        this.StopControlTimer();
+
+        if (this.control == null) return;
+        if (asked != null) this.control.result(asked.id, { applied: false, reason: reason });
+        if (layoutID != null) this.control.result(layoutID, { applied: false, reason: reason });
+    }
+
+    StartControlTimer() {
+        this.StopControlTimer();
+        this.controlTimer = setTimeout(() => {
+            this.controlTimer = null;
+            if (!this.Ready()) this.FailControl("the wall did not finish loading");
+        }, CameraWall.CONTROL_WAIT_MS);
+    }
+
+    StopControlTimer() {
+        if (this.controlTimer != null) clearTimeout(this.controlTimer);
+        this.controlTimer = null;
+    }
+
     ControlShow(cameraID, o = {}) {
         // Mid-build, or still catching up to a new layout: held, and seated
         // once the wall is up (SettleControl), as FollowObjective's camera is.
         if (!this.Ready()) {
             this.controlPending = { cameraID: cameraID, id: o.revert ? null : o.id };
             this.pendingCameraID = null;
+            this.StartControlTimer();
             return { applied: true, pending: true };
         }
 
         this.controlPending = null;
-        if (this.Select(cameraID, "command")) return { applied: true };
-        return { applied: false, reason: "camera not on this wall" };
+        if (!this.Select(cameraID, "command")) return { applied: false, reason: "camera not on this wall" };
+
+        // Also when it was already up: a GM may have tapped it there, and the
+        // command clears that "manual".
+        if (this.control != null) this.control.mainChanged("command");
+        return { applied: true };
     }
 
-    ControlLayout(layout) {
+    ControlLayout(layout, o = {}) {
         // Story mode: the story decides the layout.
         if (this.fixedLayout == null) return { applied: false, reason: "layout follows the story" };
 
         if (this.Ready() && this._layout != null && String(this._layout.id) === layout) return { applied: true };
 
+        // A newer layout replaces one still loading: that one did not happen.
+        if (this.controlLayoutID != null && this.control != null)
+            this.control.result(this.controlLayoutID, { applied: false, reason: "replaced by a newer layout command" });
+
         this.fixedLayout = layout;
+        this.controlLayoutID = o.id != null ? o.id : null;
+        this.StartControlTimer();
         this.Build();
         return { applied: true, pending: true };
     }
@@ -1160,6 +1214,7 @@ export default class CameraWall extends Widget {
 
     Dispose() {
         this.Teardown();
+        this.StopControlTimer();
         if (this.control != null) this.control.stop();
         this.control = null;
     }
