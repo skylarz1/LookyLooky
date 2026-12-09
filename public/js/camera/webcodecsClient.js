@@ -38,7 +38,9 @@
  *     server, so muted panes cost no audio bandwidth.
  *   • Viewers that can't decode a stream's codec on either path (WebCodecs,
  *     then <video>) ask for the server's H.264 copy: subscribe with
- *     `compat: true` (useCompatFor, _switchToCompat).
+ *     `compat: true` (useCompatFor, _switchToCompat).  When nothing is left
+ *     to try and still nothing is drawn, onStatus('problem', { kind:
+ *     'cant-decode' }) instead of a black pane (_checkCantDecode).
  *   • The worklet is loaded relative to this module (import.meta.url), so the
  *     client works from any page and any origin.
  */
@@ -321,6 +323,10 @@ const COMPAT_MEMORY_KEY = 'looky.h264Copy';
 const _compatFourCCs = new Set();
 // Data for this long (after the last fallback started) and not one frame drawn: that path doesn't decode.
 const NO_PICTURE_MS = 5000;
+// No fallback left (on the copy already, or `?decoder=` keeps the pane where it is), data for this
+// long after the last path started and still not one frame drawn: the pane says it can't decode
+// (_checkCantDecode).  Twice NO_PICTURE_MS, so a slow start or a pending switch never flashes it.
+const CANT_DECODE_MS = 10_000;
 const CODEC_NAMES = { hvc1: 'H.265', hev1: 'H.265', avc1: 'H.264' };
 function compatAllowed() { return _forcedDecoder !== 'webcodecs' && _forcedDecoder !== 'mse'; }
 function useCompatFor(fourCC) {
@@ -683,6 +689,8 @@ export class WebCodecsClient {
     this._compatSwitching = false;
     this._compatRetryTimer = null;
     this._pathStartedAt = 0;
+    // The "can't decode" cover is up (_checkCantDecode); sent in the viewer report as `cantDecode`.
+    this._cantDecode = false;
 
     // Decoders
     this._videoDecoder      = null;
@@ -1110,6 +1118,7 @@ export class WebCodecsClient {
       decoderError: this._lastDecoderError,
       compat: this._onCopy,
       path: this._onCopy ? 'h264-copy' : this._mse ? 'mse' : 'webcodecs',
+      cantDecode: this._cantDecode,
       visible: this._paneVisible && this._tabVisible,
       rttMs: this._pings.length ? Math.round(Math.min(...this._pings.map((p) => p.rtt))) : null,
       arrival: spread(this._arrivalLags),
@@ -1199,6 +1208,7 @@ export class WebCodecsClient {
     // buffer, which becomes invalid after this handler returns.
     this._videoCodecRecord = record.slice();
     this._pathStartedAt = 0;
+    this._cantDecode = false;   // the 'streaming' below takes the cover down; the check starts again
 
     // This browser can't decode the codec at all (remembered, or ?decoder=h264): the server's H.264 copy.
     if (!this._compat && useCompatFor(fourCC)) {
@@ -1703,10 +1713,11 @@ export class WebCodecsClient {
    * Called per arriving chunk; a normal start draws well within the time.
    */
   _checkNoPicture() {
-    if (this._stats.framesRendered || !this._pathStartedAt || !this._canSwitchToCompat()) return;
+    if (this._stats.framesRendered || !this._pathStartedAt) return;
     const now = performance.now();
     // Paused: nothing is fed; the clock starts again at the next keyframe fed.
     if (this._decodingPaused() || this._configPending) { this._pathStartedAt = 0; return; }
+    if (!this._canSwitchToCompat()) { this._checkCantDecode(now - this._pathStartedAt); return; }
     if (now - this._pathStartedAt < NO_PICTURE_MS) return;
     // Only a timer, not hard evidence: this pane on this page moves on, nothing is remembered.
     if (!this._mse && _forcedDecoder !== 'webcodecs' && this._videoCodecString && mseSupports(this._videoCodecString)) {
@@ -1715,6 +1726,31 @@ export class WebCodecsClient {
       return;
     }
     this._switchToCompat(this._mse ? '<video> drew nothing' : 'WebCodecs drew nothing', false);
+  }
+
+  /**
+   * No fallback left and still nothing drawn `waited` ms after the current
+   * path got its first keyframe: cover the pane with "can't play this camera
+   * here" (CameraPane: kind 'cant-decode') instead of leaving it black, and
+   * flag it in the viewer report (`cantDecode`).  Not while a switch to the
+   * copy is under way or the server is out of copies ('compat-full' has its
+   * own cover).  The first frame drawn takes it down (_firstPicture).
+   */
+  _checkCantDecode(waited) {
+    if (this._cantDecode || waited < CANT_DECODE_MS || this._compatSwitching || this._compatRetryTimer) return;
+    this._cantDecode = true;
+    const codec = CODEC_NAMES[this._videoFourCC] || 'this camera’s';
+    console.warn(`[LookyLooky] ${this._cameraId}: no picture ${Math.round(waited / 1000)} s after the ${this._onCopy ? 'H.264 copy' : this._mse ? '<video> fallback' : 'decoder'} started, nothing left to try — ${this._lastDecoderError || 'no decoder error'}`);
+    this._status('problem', { kind: 'cant-decode', since: Date.now() - waited, text: codec });
+  }
+
+  /** A frame was drawn: tell the host once, and take the "can't decode" cover down if it was up. */
+  _firstPicture() {
+    if (this._cantDecode) { this._cantDecode = false; this._status('streaming'); }
+    if (!this._firstFrameSent) {
+      this._firstFrameSent = true;
+      try { this._onFirstFrame(); } catch { /* host callback errors are theirs */ }
+    }
   }
 
   /**
@@ -1758,10 +1794,7 @@ export class WebCodecsClient {
     }
     this._renderer.drawFrame(frame);
     this._stats.framesRendered++;
-    if (!this._firstFrameSent) {
-      this._firstFrameSent = true;
-      try { this._onFirstFrame(); } catch { /* host callback errors are theirs */ }
-    }
+    if (!this._firstFrameSent || this._cantDecode) this._firstPicture();
   }
 
   // ── Decoder outputs ────────────────────────────────────────────────
@@ -1865,10 +1898,7 @@ export class WebCodecsClient {
       }
       this._renderer.drawFrame(toRender);
       this._stats.framesRendered++;
-      if (!this._firstFrameSent) {
-        this._firstFrameSent = true;
-        try { this._onFirstFrame(); } catch { /* host callback errors are theirs */ }
-      }
+      if (!this._firstFrameSent || this._cantDecode) this._firstPicture();
     }
 
     // Hard cap on queue depth: if decoded frames pile up (e.g. decoder bursty),
@@ -1897,6 +1927,7 @@ export class WebCodecsClient {
     this._videoCodecString = null;
     this._videoCodecRecord = null;
     this._pathStartedAt = 0;
+    this._cantDecode = false;
     for (const f of this._videoQueue) f.close();
     this._videoQueue = [];
   }

@@ -234,6 +234,17 @@ already has a trusted certificate. On the machine running Docker,
   as many cameras as it can* and asks again every 20 s. `/stats` lists each
   copy as its own stream row (*H.264 copy*, with its CPU and the delay it
   adds), and the viewer's notes say *H.264 copy*.
+- **When nothing plays: the pane says so.** If a pane gets the stream but
+  nothing it can try draws a picture (on the copy already, or a
+  `?decoder=` setting keeps it where it is) for 10 s after the last
+  attempt started, it shows *Can't play this camera here: This browser can't
+  play H.265 video on this PC. Try Chrome with graphics acceleration turned
+  on, or update the graphics driver.* instead of a black pane. The first
+  picture takes it down. `/stats` says *can't decode* in the viewer's notes,
+  with the decoder's last error. The viewer report fields behind it
+  (`path`, `software`, `codec`, `mseCodec`, `decoderOutputs`,
+  `decoderError`, `cantDecode`) are listed above `cleanReport` in
+  `server/ws-server.js`.
 - **iPhone:** it has no element fullscreen, so fullscreen is emulated.
 
 ## Configuration

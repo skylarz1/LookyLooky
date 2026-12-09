@@ -106,6 +106,13 @@ shows its own cover ("Lost the connection to LookyLooky"), and `'subscribed'`
 removes it. Thumbnail panes get `STREAM_PROBLEM` too: they receive no
 `STREAM_ERROR`.
 
+The client reports one problem of its own: `cant-decode`. The stream
+arrives, no fallback is left (on the server's H.264 copy already, or
+`?decoder=` keeps the pane where it is), and nothing was drawn 10 s after
+the current path got its first keyframe (`_checkCantDecode`). `text` is the
+codec's name ("H.265"). The first frame drawn reports `'streaming'`, which
+takes the cover down. The viewer report says `cantDecode: true` meanwhile.
+
 ## Hardware decode
 
 Chromium treats `hardwareAcceleration: 'prefer-hardware'` as a requirement,

@@ -54,6 +54,8 @@ function problemText(p) {
     case 'no-video':     return ['No video from camera', p.text];
     // This browser can't decode the stream, and the server makes no more H.264 copies (webcodecsClient.js).
     case 'compat-full':  return ['Can’t play this camera here', `This PC can’t play ${p.text} video, and the server is already converting as many cameras as it can`];
+    // The stream arrives, but nothing this browser can try draws a picture (webcodecsClient.js _checkCantDecode).
+    case 'cant-decode':  return ['Can’t play this camera here', `This browser can’t play ${p.text} video on this PC. Try Chrome with graphics acceleration turned on, or update the graphics driver.`];
     default:             return ['Camera error', p.text];
   }
 }
