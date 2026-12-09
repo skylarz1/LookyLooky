@@ -67,20 +67,21 @@ const brief = (r) => JSON.stringify({ switched: r.switched, notSwitched: r.notSw
 
   try {
     // ── Registration ──
-    const W = await open(`/wall.html?layout=${LA}&screen=${GM}&audio=none`);
+    const W = await open(`/wall.html?layout=${LA}&screen=${GM}&audio=none&camera=cpa2`);
     const V = await open(`/camera-view.html?layout=${LA}`);
     const reg = await until(async () => {
       const s = (await screens()).filter((x) => x.layout === LA);
       const w = s.find((x) => x.page === 'wall'), v = s.find((x) => x.page === 'view');
-      return w && v && w.mainCameraId === 'cpa0' && v.mainCameraId === 'cpa0' ? s : null;
+      return w && v && w.mainCameraId === 'cpa2' && v.mainCameraId === 'cpa0' ? s : null;
     });
     const regW = reg && reg.find((x) => x.page === 'wall'), regV = reg && reg.find((x) => x.page === 'view');
     check('register: a named wall and an unnamed view board register with their layout and main camera',
       !!regW && regW.screen === GM && !!regV && regV.screen === null, JSON.stringify(reg));
+    check('wall: ?camera= puts that camera in the main pane from the start', await wallIs(W.p, 'cpa2'), JSON.stringify(await wallMain(W.p)));
 
     // ── A room-wide show moves both ──
-    let r = await show(`layouts/${LA}`, { cameraId: 'cpa2', source: 'test', event: 'room-wide' });
-    let okW = await until(() => wallIs(W.p, 'cpa2'), 3000), okV = await until(() => viewIs(V.p, 'cpa2'), 3000);
+    let r = await show(`layouts/${LA}`, { cameraId: 'cpa3', source: 'test', event: 'room-wide' });
+    let okW = await until(() => wallIs(W.p, 'cpa3'), 3000), okV = await until(() => viewIs(V.p, 'cpa3'), 3000);
     check('show (room): the named wall and the unnamed view board both put the camera in the main pane',
       r.switched?.length === 2 && r.notSwitched?.length === 0 && okW && okV, brief(r) + ' ' + JSON.stringify([await wallMain(W.p), await viewMain(V.p)]));
 
@@ -88,14 +89,14 @@ const brief = (r) => JSON.stringify({ switched: r.switched, notSwitched: r.notSw
     r = await show(`screens/${GM}`, { cameraId: 'cpa1' });
     okW = await until(() => wallIs(W.p, 'cpa1'), 3000);
     await sleep(500);
-    okV = await viewIs(V.p, 'cpa2');
+    okV = await viewIs(V.p, 'cpa3');
     check('show (named): only the named wall moves, the view board stays',
       r.switched?.length === 1 && r.switched[0].screen === GM && okW && okV, brief(r) + ' ' + JSON.stringify([await wallMain(W.p), await viewMain(V.p)]));
 
     // ── A camera outside the board: reported, not forced ──
     r = await show(`layouts/${LA}`, { cameraId: 'cpa4' });
     okW = await until(() => wallIs(W.p, 'cpa4'), 3000);
-    okV = await viewIs(V.p, 'cpa2');
+    okV = await viewIs(V.p, 'cpa3');
     const outV = (r.notSwitched || []).find((x) => x.page === 'view');
     check('show: a camera not among the view board\'s panes is reported ("camera not in this layout") and nothing moves; the wall, which has it, switches',
       r.switched?.length === 1 && r.switched[0].page === 'wall' && outV && outV.reason === 'camera not in this layout' && okW && okV, brief(r));
@@ -125,6 +126,12 @@ const brief = (r) => JSON.stringify({ switched: r.switched, notSwitched: r.notSw
     okW = await until(() => wallIs(W.p, 'cpa0'), 3000);
     const after = await until(async () => { const s = (await screens()).find((x) => x.screen === GM); return s && s.mainCameraId === 'cpa0' && !s.manual ? s : null; }, 3000);
     check('tap: the next command wins over the tap (no lockout)', okW && !!after, brief(r));
+    // A command to the camera the GM tapped up: nothing moves, but it is the command's now (manual cleared).
+    await W.p.click('#wall #card-cpa1');
+    await until(async () => { const s = (await screens()).find((x) => x.screen === GM); return s && s.mainCameraId === 'cpa1' && s.manual; }, 3000);
+    r = await show(`screens/${GM}`, { cameraId: 'cpa1' });
+    const cleared = await until(async () => { const s = (await screens()).find((x) => x.screen === GM); return s && s.mainCameraId === 'cpa1' && !s.manual ? s : null; }, 3000);
+    check('tap: a command to the camera a GM tapped up answers applied and clears manual', r.switched?.length === 1 && !!cleared && await wallIs(W.p, 'cpa1'), brief(r) + ' ' + JSON.stringify(cleared));
 
     // ── hold: back to the camera before ──
     await show(`layouts/${LA}`, { cameraId: 'cpa2' });
@@ -135,6 +142,27 @@ const brief = (r) => JSON.stringify({ switched: r.switched, notSwitched: r.notSw
     const backW = await until(() => wallIs(W.p, 'cpa2'), 2000), backV = await until(() => viewIs(V.p, 'cpa2'), 2000);
     check('hold: both pages show the camera, then go back to the one before when the hold runs out',
       r.switched?.length === 2 && heldW && heldV && backW && backV, brief(r) + ' ' + JSON.stringify([await wallMain(W.p), await viewMain(V.p)]));
+
+    // A GM tap during the hold cancels it on that page; the other page still goes back.
+    r = await show(`layouts/${LA}`, { cameraId: 'cpa3', hold: 3 });
+    await until(() => wallIs(W.p, 'cpa3'), 2000);
+    await W.p.click('#wall #card-cpa1');
+    await sleep(3500);
+    const tapStays = await until(() => wallIs(W.p, 'cpa1'), 1000), tapOther = await until(() => viewIs(V.p, 'cpa2'), 2000);
+    check('hold: a GM tap during a hold cancels it (the tapped camera stays), the other page goes back',
+      tapStays && tapOther, JSON.stringify([await wallMain(W.p), await viewMain(V.p)]));
+
+    // Held commands in a row: back to the camera from before the first one, not to the first held camera.
+    await show(`layouts/${LA}`, { cameraId: 'cpa2' });
+    await until(() => wallIs(W.p, 'cpa2'), 2000);
+    await show(`layouts/${LA}`, { cameraId: 'cpa3', hold: 3 });
+    await sleep(1500);
+    await show(`layouts/${LA}`, { cameraId: 'cpa1', hold: 3 });
+    await sleep(2000);   // past the first hold's end
+    const midW = await wallIs(W.p, 'cpa1'), midV = await viewIs(V.p, 'cpa1');
+    const chainW = await until(() => wallIs(W.p, 'cpa2'), 3000), chainV = await until(() => viewIs(V.p, 'cpa2'), 2000);
+    check('hold: in a chain of held commands both pages keep the newest camera, then go back to the camera from before the chain',
+      midW && midV && chainW && chainV, JSON.stringify([await wallMain(W.p), await viewMain(V.p)]));
 
     // ── A reloaded page comes back on the last commanded camera ──
     await show(`layouts/${LA}`, { cameraId: 'cpa1' });
@@ -165,12 +193,17 @@ const brief = (r) => JSON.stringify({ switched: r.switched, notSwitched: r.notSw
     check('reconnect: the wall registers again after a dropped connection, and the replay does not undo a GM tap made after that command',
       !!again && again.mainCameraId === 'cpa0' && again.lastCommand?.result?.applied === false && await wallIs(W.p, 'cpa0'), JSON.stringify(again));
 
-    // ── control-layout ──
+    // ── control-layout, and a show that arrives while the wall builds the new layout ──
+    // The wall's camera list answers 1.5 s late, so the show lands mid-build.
+    await W.p.route('**/api/cameras', async (route) => { await sleep(1500); await route.continue(); });
     r = await api('POST', `/api/control/screens/${GM}/layout`, { layout: LB });
+    const rs = await show(`screens/${GM}`, { cameraId: 'cpa1' });
     const onB = await until(() => W.p.evaluate((id) => window.__claudiferWall._layout?.id === id && window.__claudiferWall.Ready(), LB), 8000);
-    const regB = await until(async () => { const s = (await screens()).find((x) => x.screen === GM); return s && s.layout === LB && s.mainCameraId === 'cpa0' ? s : null; }, 3000);
-    // The main camera (cpa0, tapped above) is in the new layout too, so it stays up.
+    const regB = await until(async () => { const s = (await screens()).find((x) => x.screen === GM); return s && s.layout === LB && s.mainCameraId === 'cpa1' ? s : null; }, 3000);
+    await W.p.unroute('**/api/cameras');
     check('layout: a wall in fixed-layout mode switches to the commanded layout and reports it', r.switched?.length === 1 && onB && !!regB, brief(r) + ' ' + JSON.stringify(regB));
+    check('show: a camera sent while the wall builds is answered pending and seated once the wall is up',
+      rs.switched?.length === 1 && rs.switched[0].pending === true && await wallIs(W.p, 'cpa1'), brief(rs) + ' ' + JSON.stringify(await wallMain(W.p)));
     await W.p.reload();
     const reB = await until(() => W.p.evaluate((id) => window.__claudiferWall?._layout?.id === id && window.__claudiferWall.Ready(), LB), 10000);
     check('layout: a reloaded named wall comes back on the commanded layout', !!reB);
